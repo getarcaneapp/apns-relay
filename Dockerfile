@@ -1,4 +1,3 @@
-# Local/dev build. Releases use goreleaser + docker/Dockerfile-static.
 FROM golang:1.27-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./

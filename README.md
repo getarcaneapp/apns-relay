@@ -29,6 +29,28 @@ Or with Docker:
 docker run -p 3554:3554 -v relay-data:/app/data -v ./relay.yaml:/app/config/relay.yaml:ro ghcr.io/getarcaneapp/apns-relay:latest
 ```
 
+## Post-quantum signatures
+
+Managers can register a channel with `"algorithm": "ml-dsa-87"` and a base64-encoded
+ML-DSA-87 public key. Use the matching private key for requests and pairing tokens.
+Allow at least 8 KiB per request header at the reverse proxy for `X-Arcane-Signature`.
+
+Set `require_pq_signatures: true` or `RELAY_REQUIRE_PQ_SIGNATURES=true` to require
+`ml-dsa-87` for registration, pairing, events and test pushes. Existing Ed25519 keys
+can then sign only `DELETE /v1/channels/{id}` to retire their own channel. With this
+setting off (the default), the relay also accepts Ed25519 when `algorithm` is omitted.
+
+To rotate a legacy channel in Arcane, disable mobile push, re-enable it to register a
+new ML-DSA-87 channel, then pair devices again. **Disabling mobile push revokes the old
+channel, removes pairings and discards pending notifications.** Enabling the relay
+policy alone does not revoke channels or cancel queued deliveries.
+
+The relay listens on HTTP. Terminate TLS at a trusted proxy with TLS 1.3 and hybrid
+ML-KEM enabled, and keep the HTTP hop private. Outbound HTTPS uses Go's default hybrid
+key exchange when supported by the peer, with classical fallback. Provider authentication
+is still classical: Apple uses ES256, and Google's service-account JWT flow uses RS256.
+The signature setting does not make delivery end-to-end post-quantum.
+
 ## Android (FCM)
 
 FCM delivery is off by default. To turn it on, create a service account key in the

@@ -16,7 +16,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -27,33 +26,86 @@ import (
 	"github.com/getarcaneapp/apns-relay/internal/push"
 )
 
-// messagingScope is the OAuth2 scope required by the FCM HTTP v1 API.
-const messagingScope = "https://www.googleapis.com/auth/firebase.messaging"
+type (
+	// Config for the live client.
+	Config struct {
+		ProjectID   string
+		ClientEmail string
+		PrivateKey  *rsa.PrivateKey
+		// TokenURL is where access tokens are fetched. TokenAudience is the aud claim
+		// Google checks (the service account's token_uri); it defaults to TokenURL.
+		TokenURL      string
+		TokenAudience string
+		BaseURL       string
+	}
 
-// invalidTokenMessage is how FCM describes a malformed registration token. It
-// arrives as a bare INVALID_ARGUMENT with no field details, so the message is the
-// only way to tell it apart from a payload error.
-const invalidTokenMessage = "The registration token is not a valid FCM registration token"
+	// Client sends to FCM using a persistent HTTP/2 connection pool.
+	Client struct {
+		http   *http.Client
+		tokens *tokenProvider
+		now    func() time.Time
+		cfg    Config
+	}
 
-// Config for the live client.
-type Config struct {
-	ProjectID   string
-	ClientEmail string
-	PrivateKey  *rsa.PrivateKey
-	// TokenURL is where access tokens are fetched. TokenAudience is the aud claim
-	// Google checks (the service account's token_uri); it defaults to TokenURL.
-	TokenURL      string
-	TokenAudience string
-	BaseURL       string
-}
+	// storedPayload is what envelope.BuildFCMPayload produces and the queue stores.
+	storedPayload struct {
+		Data json.RawMessage `json:"data"`
+	}
 
-// Client sends to FCM using a persistent HTTP/2 connection pool.
-type Client struct {
-	cfg    Config
-	http   *http.Client
-	tokens *tokenProvider
-	now    func() time.Time
-}
+	// androidConfig sets no collapse_key: FCM keeps only four collapsible messages
+	// per offline device and every alert has its own dedupe key. Repeats replace
+	// each other on the device through the payload's tag.
+	androidConfig struct {
+		Priority string `json:"priority"`
+		TTL      string `json:"ttl,omitempty"`
+	}
+
+	message struct {
+		Android androidConfig   `json:"android"`
+		Token   string          `json:"token"`
+		Data    json.RawMessage `json:"data"`
+	}
+
+	// tokenProvider exchanges a signed service-account assertion for an OAuth2 access
+	// token and reuses it until shortly before it expires.
+	tokenProvider struct {
+		expiresAt time.Time
+		key       *rsa.PrivateKey
+		http      *http.Client
+		now       func() time.Time
+		email     string
+		tokenURL  string
+		audience  string
+		token     string
+
+		// fetchMu lets one caller exchange a token at a time while the others wait for
+		// its result; mu only guards the cached value, so reset never waits on Google.
+		fetchMu sync.Mutex
+		mu      sync.Mutex
+	}
+
+	// LogSender records deliveries to the logger instead of contacting Google.
+	LogSender struct {
+		Log *slog.Logger
+	}
+)
+
+const (
+	// messagingScope is the OAuth2 scope required by the FCM HTTP v1 API.
+	messagingScope = "https://www.googleapis.com/auth/firebase.messaging"
+
+	// invalidTokenMessage is how FCM describes a malformed registration token. It
+	// arrives as a bare INVALID_ARGUMENT with no field details, so the message is the
+	// only way to tell it apart from a payload error.
+	invalidTokenMessage = "The registration token is not a valid FCM registration token"
+
+	// tokenRefreshMargin renews the access token this long before Google expires it.
+	tokenRefreshMargin = 5 * time.Minute
+	// clockSkew backdates iat so a relay clock running slightly fast isn't rejected.
+	clockSkew = 10 * time.Second
+	// maxErrorBody caps how much of a token endpoint error reaches logs and last_error.
+	maxErrorBody = 256
+)
 
 // NewClient constructs a live client.
 func NewClient(cfg Config) (*Client, error) {
@@ -63,17 +115,7 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.TokenURL == "" || cfg.BaseURL == "" {
 		return nil, errors.New("fcm: token and base URLs are required")
 	}
-	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          16,
-		MaxIdleConnsPerHost:   16,
-		IdleConnTimeout:       10 * time.Minute,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: time.Second,
-		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-	}
-	httpClient := &http.Client{Transport: transport, Timeout: 30 * time.Second}
+	httpClient := push.NewHTTPClient()
 	return &Client{
 		cfg:  cfg,
 		http: httpClient,
@@ -87,25 +129,6 @@ func NewClient(cfg Config) (*Client, error) {
 		},
 		now: time.Now,
 	}, nil
-}
-
-// storedPayload is what envelope.BuildFCMPayload produces and the queue stores.
-type storedPayload struct {
-	Data json.RawMessage `json:"data"`
-}
-
-// androidConfig sets no collapse_key: FCM keeps only four collapsible messages
-// per offline device and every alert has its own dedupe key. Repeats replace
-// each other on the device through the payload's tag.
-type androidConfig struct {
-	Priority string `json:"priority"`
-	TTL      string `json:"ttl,omitempty"`
-}
-
-type message struct {
-	Token   string          `json:"token"`
-	Data    json.RawMessage `json:"data"`
-	Android androidConfig   `json:"android"`
 }
 
 // Send delivers one data message. Android delivery options live here, like the
@@ -208,33 +231,6 @@ func (c *Client) Send(ctx context.Context, n push.Notification) (push.Result, er
 	return res, nil
 }
 
-// tokenProvider exchanges a signed service-account assertion for an OAuth2 access
-// token and reuses it until shortly before it expires.
-type tokenProvider struct {
-	email    string
-	key      *rsa.PrivateKey
-	tokenURL string
-	audience string
-	http     *http.Client
-	now      func() time.Time
-
-	// fetchMu lets one caller exchange a token at a time while the others wait for
-	// its result; mu only guards the cached value, so reset never waits on Google.
-	fetchMu   sync.Mutex
-	mu        sync.Mutex
-	token     string
-	expiresAt time.Time
-}
-
-const (
-	// tokenRefreshMargin renews the access token this long before Google expires it.
-	tokenRefreshMargin = 5 * time.Minute
-	// clockSkew backdates iat so a relay clock running slightly fast isn't rejected.
-	clockSkew = 10 * time.Second
-	// maxErrorBody caps how much of a token endpoint error reaches logs and last_error.
-	maxErrorBody = 256
-)
-
 func (p *tokenProvider) cached(now time.Time) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -323,11 +319,6 @@ func (p *tokenProvider) reset() {
 	p.mu.Lock()
 	p.token = ""
 	p.mu.Unlock()
-}
-
-// LogSender records deliveries to the logger instead of contacting Google.
-type LogSender struct {
-	Log *slog.Logger
 }
 
 // Send logs the delivery metadata (never the payload or token) and reports success.

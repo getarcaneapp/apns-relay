@@ -76,18 +76,18 @@ func TestClientSendClassification(t *testing.T) {
 		t.Fatal(err)
 	}
 	cases := []struct {
-		status int
 		reason string
+		status int
 		want   push.Outcome
 	}{
-		{200, "", push.OutcomeSent},
-		{410, "Unregistered", push.OutcomeInvalidToken},
-		{400, "BadDeviceToken", push.OutcomeInvalidToken},
-		{403, "ExpiredProviderToken", push.OutcomeRetry},
-		{429, "TooManyRequests", push.OutcomeRetry},
-		{503, "ServiceUnavailable", push.OutcomeRetry},
-		{400, "PayloadTooLarge", push.OutcomeFailed},
-		{400, "TopicDisallowed", push.OutcomeFailed},
+		{status: 200, reason: "", want: push.OutcomeSent},
+		{status: 410, reason: "Unregistered", want: push.OutcomeInvalidToken},
+		{status: 400, reason: "BadDeviceToken", want: push.OutcomeInvalidToken},
+		{status: 403, reason: "ExpiredProviderToken", want: push.OutcomeRetry},
+		{status: 429, reason: "TooManyRequests", want: push.OutcomeRetry},
+		{status: 503, reason: "ServiceUnavailable", want: push.OutcomeRetry},
+		{status: 400, reason: "PayloadTooLarge", want: push.OutcomeFailed},
+		{status: 400, reason: "TopicDisallowed", want: push.OutcomeFailed},
 	}
 	for _, tc := range cases {
 		status, reason = tc.status, tc.reason

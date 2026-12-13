@@ -13,6 +13,11 @@ import (
 	"io"
 )
 
+// Sealer encrypts and decrypts small values with AES-256-GCM.
+type Sealer struct {
+	aead cipher.AEAD
+}
+
 // NewID returns a random, URL-safe identifier with the given prefix (e.g. "ch_").
 func NewID(prefix string) string {
 	var b [16]byte
@@ -37,11 +42,6 @@ func HashSecret(secret string) []byte {
 // SecretMatches compares a presented secret against a stored hash in constant time.
 func SecretMatches(secret string, hash []byte) bool {
 	return subtle.ConstantTimeCompare(HashSecret(secret), hash) == 1
-}
-
-// Sealer encrypts and decrypts small values with AES-256-GCM.
-type Sealer struct {
-	aead cipher.AEAD
 }
 
 // NewSealer builds a Sealer from a 32-byte key.

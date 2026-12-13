@@ -33,8 +33,26 @@ func TestResolveDefaults(t *testing.T) {
 		t.Fatalf("resolve: %v", err)
 	}
 	if cfg.ListenAddr != DefaultListenAddr || cfg.Workers != DefaultWorkers || cfg.APNS.Topic != DefaultAPNSTopic ||
-		cfg.FCM.Mode != FCMModeDisabled || cfg.FCM.Enabled() {
+		cfg.FCM.Mode != FCMModeDisabled || cfg.FCM.Enabled() || cfg.RequirePQSignatures {
 		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+}
+
+func TestRequirePQSignatures(t *testing.T) {
+	f, err := ParseFile([]byte("require_pq_signatures: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := resolve(*f, env(nil), noFiles)
+	if err != nil || !cfg.RequirePQSignatures {
+		t.Fatalf("expected YAML to require PQ signatures: %v", err)
+	}
+	cfg, err = resolve(*f, env(map[string]string{"RELAY_REQUIRE_PQ_SIGNATURES": "false"}), noFiles)
+	if err != nil || cfg.RequirePQSignatures {
+		t.Fatalf("expected environment override: %v", err)
+	}
+	if _, err = resolve(*f, env(map[string]string{"RELAY_REQUIRE_PQ_SIGNATURES": "typo"}), noFiles); err == nil {
+		t.Fatal("invalid policy must fail startup")
 	}
 }
 

@@ -1,12 +1,9 @@
-# Slightly Modified Version of docker's golangci lint configuration to fit arcanes standards
-version: "2"
+version: '2'
 
 run:
-  go: "1.27.2"
-  build-tags:
-    - exclude_frontend
-    - playwright
-  timeout: 5m
+  go: '1.27.5'
+  timeout: 15m
+  allow-serial-runners: true
 
 issues:
   max-issues-per-linter: 0
@@ -25,11 +22,13 @@ formatters:
   settings:
     gci:
       sections:
-        - prefix(arena,archive/,bufio,bytes,cmp,compress/,container/,context,crypto,database/,debug/,embed,encoding,errors,expvar,flag,fmt,go/,hash,html,image,index/,io,iter,log,maps,math,mime,net,os,path,plugin,reflect,regexp,runtime,slices,sort,strconv,strings,structs,sync,syscall,testing,text/,time,unicode,unique,unsafe,uuid,weak)
+        - standard
         - default
-        - localmodule
+        - prefix(kit.getarcane.app)
+        - prefix(github.com/getarcaneapp/apns-relay)
       custom-order: true
     gofumpt:
+      module-path: github.com/getarcaneapp/apns-relay
       extra:
         group-params: true
         clothe-returns: true
@@ -39,14 +38,18 @@ linters:
   default: none
   enable:
     - copyloopvar
+    - decorder
     - depguard
     - errcheck
     - errorlint
+    - exptostd
+    - exhaustruct_v5
     - forbidigo
     - gocognit
     - gocritic
     - gomodguard_v2
     - govet
+    - grouper
     - importas
     - ineffassign
     - lll
@@ -66,32 +69,38 @@ linters:
     - gocyclo
 
   settings:
+    decorder:
+      dec-order:
+        - type
+        - const
+        - var
+        - func
+      ignore-underscore-vars: false
+      disable-dec-order-check: false
+      disable-init-func-first-check: false
+      disable-dec-num-check: true
+
     depguard:
       rules:
         main:
           deny:
-            - pkg: io/ioutil
-              desc: io/ioutil package has been deprecated
-            - pkg: github.com/docker/docker/errdefs
-              desc: use github.com/containerd/errdefs instead.
-            - pkg: golang.org/x/exp/maps
-              desc: use stdlib maps package
-            - pkg: golang.org/x/exp/slices
-              desc: use stdlib slices package
-            - pkg: "github.com/google/uuid"
+            - pkg: 'github.com/google/uuid'
               desc: Use stdlib uuid instead.
-            - pkg: "gopkg.in/yaml.v3"
+            - pkg: 'gopkg.in/yaml.v3'
               desc: Use go.yaml.in/yaml/v4 instead.
+
+    exhaustruct_v5:
+      explicit-mode: true
 
     forbidigo:
       analyze-types: true
       forbid:
         - pattern: 'context\.Background'
-          pkg: "^context$"
-          msg: "in tests, use t.Context() instead of context.Background()"
+          pkg: '^context$'
+          msg: 'in tests, use t.Context() instead of context.Background()'
         - pattern: 'context\.TODO'
-          pkg: "^context$"
-          msg: "in tests, use t.Context() instead of context.TODO()"
+          pkg: '^context$'
+          msg: 'in tests, use t.Context() instead of context.TODO()'
 
     gocritic:
       disabled-checks:
@@ -104,32 +113,30 @@ linters:
         - style
 
     gocognit:
-      min-complexity: 40
+      min-complexity: 45
 
     importas:
+      no-unaliased: true
       alias:
-        - pkg: go.getarcane.app/docker
-          alias: docker
-        - pkg: github.com/getarcaneapp/arcane/backend/v2/internal/docker
-          alias: dockerInternal
+        - pkg: kit.getarcane.app
+          alias: kit
 
     lll:
       line-length: 200
 
     govet:
-      enable:
-        - shadow
+      enable-all: true
       settings:
         shadow:
           strict: true
 
     grouper:
       const-require-single-const: true
-      const-require-grouping: true
+      const-require-grouping: false
       var-require-single-var: true
-      var-require-grouping: true
+      var-require-grouping: false
       type-require-single-type: true
-      type-require-grouping: true
+      type-require-grouping: false
 
     nakedret:
       # Disallow naked returns if func has more lines of code than this setting.
@@ -140,17 +147,13 @@ linters:
       rules:
         - name: package-comments
           disabled: true
+        - name: redundant-import-alias
 
     sloglint:
-      context: "all" # https://github.com/go-simpler/sloglint#context-only
+      context: 'all' # https://github.com/go-simpler/sloglint#context-only
       kv-only: true # https://github.com/go-simpler/sloglint#key-value-pairs-only
       static-msg: true # https://github.com/go-simpler/sloglint#static-message
       key-naming-case: camel
 
   exclusions:
     generated: strict
-    rules:
-      # The legacy edge message protocol uses deprecated tunnel.proto messages until v3 removes both.
-      - path: pkg/libarcane/edge/
-        linters: [staticcheck]
-        text: "SA1019: .*proto/tunnel/v1"

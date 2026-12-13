@@ -19,6 +19,21 @@ import (
 	"github.com/getarcaneapp/apns-relay/internal/push"
 )
 
+// fakeGoogle serves both the OAuth2 token endpoint and the FCM send endpoint.
+type fakeGoogle struct {
+	t          *testing.T
+	gotMessage map[string]any
+	tokenBody  string
+	respBody   string
+	gotAuth    string
+	gotPath    string
+	assertion  string
+	// tokenStatus and tokenBody, when set, replace a successful token response.
+	tokenStatus int
+	status      int
+	tokenCalls  atomic.Int32
+}
+
 func TestAssertionIsValidRS256(t *testing.T) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -55,21 +70,6 @@ func TestAssertionIsValidRS256(t *testing.T) {
 	if err = rsa.VerifyPKCS1v15(&key.PublicKey, crypto.SHA256, digest[:], sig); err != nil {
 		t.Fatalf("signature does not verify: %v", err)
 	}
-}
-
-// fakeGoogle serves both the OAuth2 token endpoint and the FCM send endpoint.
-type fakeGoogle struct {
-	t          *testing.T
-	tokenCalls atomic.Int32
-	// tokenStatus and tokenBody, when set, replace a successful token response.
-	tokenStatus int
-	tokenBody   string
-	status      int
-	respBody    string
-	gotAuth     string
-	gotPath     string
-	gotMessage  map[string]any
-	assertion   string
 }
 
 func (f *fakeGoogle) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -142,26 +142,26 @@ func TestClientSendClassification(t *testing.T) {
 	payload := []byte(`{"data":{"title":"T","message":"B","tag":"d-1"}}`)
 	cases := []struct {
 		name       string
-		status     int
 		body       string
-		want       push.Outcome
 		wantReason string
+		status     int
+		want       push.Outcome
 	}{
-		{"sent", 200, `{"name":"projects/proj-1/messages/123"}`, push.OutcomeSent, ""},
-		{"unregistered", 404, fcmError("NOT_FOUND", "UNREGISTERED"), push.OutcomeInvalidToken, "UNREGISTERED"},
+		{name: "sent", status: 200, body: `{"name":"projects/proj-1/messages/123"}`, want: push.OutcomeSent, wantReason: ""},
+		{name: "unregistered", status: 404, body: fcmError("NOT_FOUND", "UNREGISTERED"), want: push.OutcomeInvalidToken, wantReason: "UNREGISTERED"},
 		// A wrong Firebase project is a relay config error: fail, never delete installations.
-		{"sender mismatch", 403, fcmError("PERMISSION_DENIED", "SENDER_ID_MISMATCH"), push.OutcomeFailed, "SENDER_ID_MISMATCH"},
+		{name: "sender mismatch", status: 403, body: fcmError("PERMISSION_DENIED", "SENDER_ID_MISMATCH"), want: push.OutcomeFailed, wantReason: "SENDER_ID_MISMATCH"},
 		// The shape FCM actually returns for a malformed token: no field violations.
-		{"bad token", 400, fcmErrorMessage("INVALID_ARGUMENT", "INVALID_ARGUMENT", invalidTokenMessage), push.OutcomeInvalidToken, "INVALID_ARGUMENT"},
-		{"bad token field", 400, fcmError("INVALID_ARGUMENT", "INVALID_ARGUMENT", "message.token"), push.OutcomeInvalidToken, "INVALID_ARGUMENT"},
-		{"bad payload", 400, fcmError("INVALID_ARGUMENT", "INVALID_ARGUMENT", "message.data[0].value"), push.OutcomeFailed, "INVALID_ARGUMENT"},
-		{"bad argument", 400, fcmError("INVALID_ARGUMENT", "INVALID_ARGUMENT"), push.OutcomeFailed, "INVALID_ARGUMENT"},
-		{"quota", 429, fcmError("RESOURCE_EXHAUSTED", "QUOTA_EXCEEDED"), push.OutcomeRetry, "QUOTA_EXCEEDED"},
-		{"unavailable", 503, fcmError("UNAVAILABLE", "UNAVAILABLE"), push.OutcomeRetry, "UNAVAILABLE"},
-		{"internal", 500, fcmError("INTERNAL", "INTERNAL"), push.OutcomeRetry, "INTERNAL"},
-		{"bad gateway", 502, "<html>", push.OutcomeRetry, ""},
-		{"unauthenticated", 401, fcmError("UNAUTHENTICATED", ""), push.OutcomeRetry, "UNAUTHENTICATED"},
-		{"wrong project", 404, fcmError("NOT_FOUND", ""), push.OutcomeFailed, "NOT_FOUND"},
+		{name: "bad token", status: 400, body: fcmErrorMessage("INVALID_ARGUMENT", "INVALID_ARGUMENT", invalidTokenMessage), want: push.OutcomeInvalidToken, wantReason: "INVALID_ARGUMENT"},
+		{name: "bad token field", status: 400, body: fcmError("INVALID_ARGUMENT", "INVALID_ARGUMENT", "message.token"), want: push.OutcomeInvalidToken, wantReason: "INVALID_ARGUMENT"},
+		{name: "bad payload", status: 400, body: fcmError("INVALID_ARGUMENT", "INVALID_ARGUMENT", "message.data[0].value"), want: push.OutcomeFailed, wantReason: "INVALID_ARGUMENT"},
+		{name: "bad argument", status: 400, body: fcmError("INVALID_ARGUMENT", "INVALID_ARGUMENT"), want: push.OutcomeFailed, wantReason: "INVALID_ARGUMENT"},
+		{name: "quota", status: 429, body: fcmError("RESOURCE_EXHAUSTED", "QUOTA_EXCEEDED"), want: push.OutcomeRetry, wantReason: "QUOTA_EXCEEDED"},
+		{name: "unavailable", status: 503, body: fcmError("UNAVAILABLE", "UNAVAILABLE"), want: push.OutcomeRetry, wantReason: "UNAVAILABLE"},
+		{name: "internal", status: 500, body: fcmError("INTERNAL", "INTERNAL"), want: push.OutcomeRetry, wantReason: "INTERNAL"},
+		{name: "bad gateway", status: 502, body: "<html>", want: push.OutcomeRetry, wantReason: ""},
+		{name: "unauthenticated", status: 401, body: fcmError("UNAUTHENTICATED", ""), want: push.OutcomeRetry, wantReason: "UNAUTHENTICATED"},
+		{name: "wrong project", status: 404, body: fcmError("NOT_FOUND", ""), want: push.OutcomeFailed, wantReason: "NOT_FOUND"},
 	}
 	for _, tc := range cases {
 		fake.status, fake.respBody = tc.status, tc.body

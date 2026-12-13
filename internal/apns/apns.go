@@ -14,46 +14,66 @@ import (
 	"io"
 	"log/slog"
 	"math/big"
-	"net"
 	"net/http"
 	"strconv"
 	"sync"
 	"time"
 
-	kit "go.getarcane.app/kit/pkg"
+	kit "kit.getarcane.app"
 
 	"github.com/getarcaneapp/apns-relay/internal/push"
 )
 
-// Environment selects the APNs host.
-type Environment string
+type (
+	// Environment selects the APNs host.
+	Environment string
 
-// APNs environments, chosen per installation from its aps-environment entitlement.
+	// Config for the live client.
+	Config struct {
+		KeyID         string
+		TeamID        string
+		Topic         string
+		PrivateKey    *ecdsa.PrivateKey
+		SandboxURL    string
+		ProductionURL string
+	}
+
+	// Client sends to APNs using a persistent HTTP/2 connection pool.
+	Client struct {
+		http   *http.Client
+		tokens *tokenProvider
+		cfg    Config
+	}
+
+	// tokenProvider mints ES256 provider tokens and reuses them for up to 50 minutes,
+	// inside Apple's 20–60 minute window.
+	tokenProvider struct {
+		issuedAt time.Time
+		key      *ecdsa.PrivateKey
+		now      func() time.Time
+		keyID    string
+		teamID   string
+		token    string
+		mu       sync.Mutex
+	}
+
+	// LogSender records deliveries to the logger instead of contacting Apple.
+	LogSender struct {
+		Log *slog.Logger
+	}
+)
+
 const (
+	// APNs environments, chosen per installation from its aps-environment entitlement.
 	EnvironmentSandbox    Environment = "sandbox"
 	EnvironmentProduction Environment = "production"
+
+	tokenLifetime = 50 * time.Minute
 )
 
 // ValidEnvironment reports whether e is a known environment.
 func ValidEnvironment(e string) bool {
 	return e == string(EnvironmentSandbox) || e == string(EnvironmentProduction)
-}
-
-// Config for the live client.
-type Config struct {
-	KeyID         string
-	TeamID        string
-	Topic         string
-	PrivateKey    *ecdsa.PrivateKey
-	SandboxURL    string
-	ProductionURL string
-}
-
-// Client sends to APNs using a persistent HTTP/2 connection pool.
-type Client struct {
-	cfg    Config
-	http   *http.Client
-	tokens *tokenProvider
 }
 
 // NewClient constructs a live client.
@@ -64,19 +84,9 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.SandboxURL == "" || cfg.ProductionURL == "" {
 		return nil, errors.New("apns: sandbox and production URLs are required")
 	}
-	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          16,
-		MaxIdleConnsPerHost:   16,
-		IdleConnTimeout:       10 * time.Minute,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: time.Second,
-		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-	}
 	return &Client{
 		cfg:    cfg,
-		http:   &http.Client{Transport: transport, Timeout: 30 * time.Second},
+		http:   push.NewHTTPClient(),
 		tokens: &tokenProvider{keyID: cfg.KeyID, teamID: cfg.TeamID, key: cfg.PrivateKey, now: time.Now},
 	}, nil
 }
@@ -142,21 +152,6 @@ func (c *Client) Send(ctx context.Context, n push.Notification) (push.Result, er
 	return res, nil
 }
 
-// tokenProvider mints ES256 provider tokens and reuses them for up to 50 minutes,
-// inside Apple's 20–60 minute window.
-type tokenProvider struct {
-	keyID  string
-	teamID string
-	key    *ecdsa.PrivateKey
-	now    func() time.Time
-
-	mu       sync.Mutex
-	token    string
-	issuedAt time.Time
-}
-
-const tokenLifetime = 50 * time.Minute
-
 func (p *tokenProvider) Token() (string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -191,11 +186,6 @@ func (p *tokenProvider) Token() (string, error) {
 // ParseJWTSignature is exported for tests: splits a compact JWT signature into r,s.
 func ParseJWTSignature(sig []byte) (*big.Int, *big.Int) {
 	return new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:])
-}
-
-// LogSender records deliveries to the logger instead of contacting Apple.
-type LogSender struct {
-	Log *slog.Logger
 }
 
 // Send logs the delivery metadata (never the payload or token) and reports success.

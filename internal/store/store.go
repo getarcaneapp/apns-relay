@@ -15,64 +15,96 @@ import (
 	_ "modernc.org/sqlite" // registers the pure-Go "sqlite" database/sql driver
 )
 
-// Sentinel errors returned by Store methods.
+type (
+	// Store wraps the SQLite database.
+	Store struct {
+		db  *sql.DB
+		now func() time.Time
+	}
+
+	// Channel is a registered manager instance identified by its signing key.
+	Channel struct {
+		CreatedAt time.Time
+		RevokedAt *time.Time
+		ID        string
+		Algorithm string
+		PublicKey []byte
+	}
+
+	// Installation is a device app install known to the relay.
+	Installation struct {
+		CreatedAt       time.Time
+		LastSeenAt      time.Time
+		ID              string
+		Platform        string
+		APNSEnvironment string
+		AppVersion      string
+		SecretHash      []byte
+		DeviceTokenEnc  []byte
+	}
+
+	// Binding links an installation to a channel under an opaque recipient id.
+	Binding struct {
+		CreatedAt      time.Time
+		RecipientID    string
+		InstallationID string
+		ChannelID      string
+		Subject        string
+	}
+
+	// Recipient is a resolved binding plus the installation needed to deliver to it.
+	Recipient struct {
+		RecipientID     string
+		InstallationID  string
+		Platform        string
+		APNSEnvironment string
+		DeviceTokenEnc  []byte
+	}
+
+	// Delivery is one queued push to one recipient.
+	Delivery struct {
+		NextAttemptAt  time.Time
+		UpdatedAt      time.Time
+		CreatedAt      time.Time
+		RecipientID    string
+		InstallationID string
+		CollapseID     string
+		Status         string
+		LastError      string
+		EventID        string
+		ChannelID      string
+		Payload        []byte
+		Attempts       int
+		ID             int64
+	}
+
+	// NewDelivery is the input for enqueueing.
+	NewDelivery struct {
+		RecipientID    string
+		InstallationID string
+		Payload        []byte
+	}
+)
+
+const (
+	// Delivery statuses.
+	DeliveryPending = "pending"
+	DeliverySent    = "sent"
+	DeliveryFailed  = "failed"
+	DeliveryDropped = "dropped"
+
+	deliveryColumns = `id, channel_id, event_id, recipient_id, installation_id, collapse_id, payload, status, attempts, next_attempt_at,
+	COALESCE(last_error, ''), created_at, updated_at`
+)
+
 var (
+	// Sentinel errors returned by Store methods.
 	ErrNotFound = errors.New("not found")
 	ErrRevoked  = errors.New("channel revoked")
 	ErrConflict = errors.New("conflict")
-)
 
-// Store wraps the SQLite database.
-type Store struct {
-	db  *sql.DB
-	now func() time.Time
-}
-
-// Open opens (creating if necessary) the database at path and applies migrations.
-// Use ":memory:" for tests.
-func Open(path string) (*Store, error) {
-	dsn := "file:" + path
-	if path == ":memory:" {
-		dsn = "file::memory:?cache=shared"
-	} else {
-		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
-			return nil, fmt.Errorf("create database directory: %w", err)
-		}
-	}
-	q := url.Values{}
-	q.Add("_pragma", "journal_mode(WAL)")
-	q.Add("_pragma", "busy_timeout(5000)")
-	q.Add("_pragma", "foreign_keys(1)")
-	q.Add("_pragma", "synchronous(NORMAL)")
-	q.Set("_txlock", "immediate")
-	sep := "?"
-	if path == ":memory:" {
-		sep = "&"
-	}
-	db, err := sql.Open("sqlite", dsn+sep+q.Encode())
-	if err != nil {
-		return nil, err
-	}
-	// SQLite allows a single writer; keep the pool small so writes queue in-process
-	// instead of hammering busy_timeout.
-	db.SetMaxOpenConns(4)
-	db.SetConnMaxLifetime(0)
-	s := &Store{db: db, now: time.Now}
-	if err = s.migrate(context.Background()); err != nil { //nolint:forbidigo // Open has no caller context
-		_ = db.Close()
-		return nil, err
-	}
-	return s, nil
-}
-
-// Close closes the database.
-func (s *Store) Close() error { return s.db.Close() }
-
-// Ping verifies connectivity.
-func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
-
-var migrations = []string{
-	`CREATE TABLE channels (
+	migrations = []string{
+		`CREATE TABLE channels (
 		id TEXT PRIMARY KEY,
 		algorithm TEXT NOT NULL,
 		public_key BLOB NOT NULL,
@@ -137,7 +169,51 @@ var migrations = []string{
 	CREATE INDEX deliveries_due ON deliveries(status, next_attempt_at);
 	CREATE INDEX deliveries_installation ON deliveries(installation_id);
 	CREATE INDEX deliveries_updated ON deliveries(updated_at);`,
+	}
+)
+
+// Open opens (creating if necessary) the database at path and applies migrations.
+// Use ":memory:" for tests.
+func Open(path string) (*Store, error) {
+	dsn := "file:" + path
+	if path == ":memory:" {
+		dsn = "file::memory:?cache=shared"
+	} else {
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			return nil, fmt.Errorf("create database directory: %w", err)
+		}
+	}
+	q := url.Values{}
+	q.Add("_pragma", "journal_mode(WAL)")
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "foreign_keys(1)")
+	q.Add("_pragma", "synchronous(NORMAL)")
+	q.Set("_txlock", "immediate")
+	sep := "?"
+	if path == ":memory:" {
+		sep = "&"
+	}
+	db, err := sql.Open("sqlite", dsn+sep+q.Encode())
+	if err != nil {
+		return nil, err
+	}
+	// SQLite allows a single writer; keep the pool small so writes queue in-process
+	// instead of hammering busy_timeout.
+	db.SetMaxOpenConns(4)
+	db.SetConnMaxLifetime(0)
+	s := &Store{db: db, now: time.Now}
+	if err = s.migrate(context.Background()); err != nil { //nolint:forbidigo // Open has no caller context
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
 }
+
+// Close closes the database.
+func (s *Store) Close() error { return s.db.Close() }
+
+// Ping verifies connectivity.
+func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 
 func (s *Store) migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)`); err != nil {
@@ -169,15 +245,6 @@ func (s *Store) migrate(ctx context.Context) error {
 }
 
 // ---- Channels -------------------------------------------------------------
-
-// Channel is a registered manager instance identified by its Ed25519 public key.
-type Channel struct {
-	ID        string
-	Algorithm string
-	PublicKey []byte
-	CreatedAt time.Time
-	RevokedAt *time.Time
-}
 
 // CreateChannel registers a public key. If an active channel already exists for the
 // same key, that channel is returned instead (registration is idempotent).
@@ -267,18 +334,6 @@ func (s *Store) RevokeChannel(ctx context.Context, id string) error {
 
 // ---- Installations --------------------------------------------------------
 
-// Installation is a device app install known to the relay.
-type Installation struct {
-	ID              string
-	SecretHash      []byte
-	Platform        string
-	APNSEnvironment string
-	DeviceTokenEnc  []byte
-	AppVersion      string
-	CreatedAt       time.Time
-	LastSeenAt      time.Time
-}
-
 // CreateInstallation inserts a new installation.
 func (s *Store) CreateInstallation(ctx context.Context, in *Installation) error {
 	now := s.now()
@@ -348,15 +403,6 @@ func (s *Store) DeleteInstallation(ctx context.Context, id string) error {
 
 // ---- Bindings -------------------------------------------------------------
 
-// Binding links an installation to a channel under an opaque recipient id.
-type Binding struct {
-	RecipientID    string
-	InstallationID string
-	ChannelID      string
-	Subject        string
-	CreatedAt      time.Time
-}
-
 // Pair creates a binding, consuming the pairing nonce. If the installation is already
 // bound to the channel the existing binding is returned. Returns ErrConflict when the
 // nonce was already used.
@@ -423,15 +469,6 @@ func (s *Store) Unpair(ctx context.Context, recipientID, installationID string) 
 	return nil
 }
 
-// Recipient is a resolved binding plus the installation needed to deliver to it.
-type Recipient struct {
-	RecipientID     string
-	InstallationID  string
-	Platform        string
-	APNSEnvironment string
-	DeviceTokenEnc  []byte
-}
-
 // ResolveRecipients returns the recipients of channelID among ids; unknown ids are omitted.
 func (s *Store) ResolveRecipients(ctx context.Context, channelID string, ids []string) ([]Recipient, error) {
 	if len(ids) == 0 {
@@ -466,38 +503,6 @@ func (s *Store) ResolveRecipients(ctx context.Context, channelID string, ids []s
 
 // ---- Events & deliveries --------------------------------------------------
 
-// Delivery statuses.
-const (
-	DeliveryPending = "pending"
-	DeliverySent    = "sent"
-	DeliveryFailed  = "failed"
-	DeliveryDropped = "dropped"
-)
-
-// Delivery is one queued push to one recipient.
-type Delivery struct {
-	ID             int64
-	ChannelID      string
-	EventID        string
-	RecipientID    string
-	InstallationID string
-	CollapseID     string
-	Payload        []byte
-	Status         string
-	Attempts       int
-	NextAttemptAt  time.Time
-	LastError      string
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
-}
-
-// NewDelivery is the input for enqueueing.
-type NewDelivery struct {
-	RecipientID    string
-	InstallationID string
-	Payload        []byte
-}
-
 // EnqueueEvent records the event and its per-recipient deliveries atomically.
 // It returns ErrConflict if the (channel, event) pair was already accepted.
 func (s *Store) EnqueueEvent(ctx context.Context, channelID, eventID, collapseID string, deliveries []NewDelivery) error {
@@ -526,9 +531,6 @@ func (s *Store) EnqueueEvent(ctx context.Context, channelID, eventID, collapseID
 	}
 	return tx.Commit()
 }
-
-const deliveryColumns = `id, channel_id, event_id, recipient_id, installation_id, collapse_id, payload, status, attempts, next_attempt_at,
-	COALESCE(last_error, ''), created_at, updated_at`
 
 func (s *Store) queryDeliveries(ctx context.Context, query string, args ...any) ([]Delivery, error) {
 	rows, err := s.db.QueryContext(ctx, query, args...)

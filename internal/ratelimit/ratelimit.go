@@ -6,19 +6,21 @@ import (
 	"time"
 )
 
-type bucket struct {
-	tokens   float64
-	lastSeen time.Time
-}
+type (
+	bucket struct {
+		lastSeen time.Time
+		tokens   float64
+	}
 
-// Limiter allows `limit` events per `window` for each key, refilling continuously.
-type Limiter struct {
-	mu      sync.Mutex
-	buckets map[string]*bucket
-	limit   float64
-	window  time.Duration
-	now     func() time.Time
-}
+	// Limiter allows `limit` events per `window` for each key, refilling continuously.
+	Limiter struct {
+		buckets map[string]*bucket
+		now     func() time.Time
+		limit   float64
+		window  time.Duration
+		mu      sync.Mutex
+	}
+)
 
 // New creates a limiter. A limit <= 0 disables limiting.
 func New(limit int, window time.Duration) *Limiter {

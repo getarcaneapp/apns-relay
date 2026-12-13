@@ -12,20 +12,117 @@ import (
 	"time"
 	"unicode/utf8"
 
-	kit "go.getarcane.app/kit/pkg"
+	kit "kit.getarcane.app"
 )
 
-// Version is the only envelope version the relay accepts.
-const Version = 1
+type (
+	// Resource identifies the object an event is about.
+	Resource struct {
+		Kind string `json:"kind"`
+		ID   string `json:"id"`
+		Name string `json:"name,omitempty"`
+	}
 
-// MaxAPNSPayloadBytes is Apple's hard limit for alert pushes.
-const MaxAPNSPayloadBytes = 4096
+	// Route is the typed deep link the app should open on tap.
+	Route struct {
+		Kind          string `json:"kind"`
+		Tab           string `json:"tab,omitempty"`
+		EnvironmentID string `json:"environmentId,omitempty"`
+		ID            string `json:"id,omitempty"`
+	}
 
-// MaxFCMPayloadBytes is Google's limit for the data portion of a message.
-const MaxFCMPayloadBytes = 4096
+	// Envelope is the v1 signed event body sent by the manager.
+	Envelope struct {
+		OccurredAt      time.Time `json:"occurredAt"`
+		Resource        *Resource `json:"resource,omitempty"`
+		Route           Route     `json:"route"`
+		EnvironmentName string    `json:"environmentName"`
+		Severity        string    `json:"severity"`
+		EnvironmentID   string    `json:"environmentId"`
+		Type            string    `json:"type"`
+		Title           string    `json:"title"`
+		Body            string    `json:"body"`
+		EventID         string    `json:"eventId"`
+		ChannelID       string    `json:"channelId"`
+		RecipientIDs    []string  `json:"recipientIds"`
+		Version         int       `json:"v"`
+	}
 
-// Field limits enforced on incoming envelopes.
+	// APNSAlert is the aps.alert dictionary.
+	APNSAlert struct {
+		Title string `json:"title"`
+		Body  string `json:"body"`
+	}
+
+	// APS is the Apple-defined portion of the payload.
+	APS struct {
+		Alert             APNSAlert `json:"alert"`
+		Sound             string    `json:"sound,omitempty"`
+		ThreadID          string    `json:"thread-id,omitempty"`
+		InterruptionLevel string    `json:"interruption-level,omitempty"`
+		// MutableContent lets the app's notification service extension dedupe
+		// and roll up alerts before they are shown.
+		MutableContent int `json:"mutable-content,omitempty"`
+	}
+
+	// ArcaneData is the custom portion the app uses for routing.
+	ArcaneData struct {
+		OccurredAt      time.Time `json:"occurredAt"`
+		Resource        *Resource `json:"resource,omitempty"`
+		Route           Route     `json:"route"`
+		EventID         string    `json:"eventId"`
+		Type            string    `json:"type"`
+		Severity        string    `json:"severity"`
+		EnvironmentID   string    `json:"environmentId,omitempty"`
+		EnvironmentName string    `json:"environmentName,omitempty"`
+		ChannelID       string    `json:"channelId"`
+		DedupeKey       string    `json:"dedupeKey"`
+		Version         int       `json:"v"`
+	}
+
+	// APNSPayload is the full push payload.
+	APNSPayload struct {
+		Arcane ArcaneData `json:"arcane"`
+		APS    APS        `json:"aps"`
+	}
+
+	// FCMData is the data map of an FCM message. FCM only allows string values. The
+	// keys follow expo-notifications, which presents data-only messages itself: tag
+	// replaces an alert already in the tray, threadIdentifier groups alerts, and body
+	// is a JSON object string that the app receives as the notification's data.
+	FCMData struct {
+		Title            string `json:"title"`
+		Message          string `json:"message"`
+		Tag              string `json:"tag"`
+		ThreadIdentifier string `json:"threadIdentifier"`
+		ChannelID        string `json:"channelId"`
+		Body             string `json:"body"`
+	}
+
+	// FCMBody is the object encoded into FCMData.Body. It mirrors the APNs payload,
+	// so the app reads the routing data from "arcane" on both platforms.
+	FCMBody struct {
+		Arcane ArcaneData `json:"arcane"`
+	}
+
+	// FCMPayload is the stored FCM payload; the FCM client adds the token and
+	// Android delivery options when it sends.
+	FCMPayload struct {
+		Data FCMData `json:"data"`
+	}
+)
+
 const (
+	// Version is the only envelope version the relay accepts.
+	Version = 1
+
+	// MaxAPNSPayloadBytes is Apple's hard limit for alert pushes.
+	MaxAPNSPayloadBytes = 4096
+
+	// MaxFCMPayloadBytes is Google's limit for the data portion of a message.
+	MaxFCMPayloadBytes = 4096
+
+	// Field limits enforced on incoming envelopes.
 	MaxEventIDLen         = 64 // also used as apns-collapse-id, which Apple caps at 64 bytes
 	MaxTitleLen           = 120
 	MaxBodyLen            = 500
@@ -33,81 +130,49 @@ const (
 	MaxResourceNameLen    = 200
 	MaxResourceIDLen      = 128
 	MaxRecipients         = 500
-)
 
-// EventTypes mirrors Arcane's NotificationEventType values (plus "test").
-var EventTypes = map[string]bool{
-	"image_update":        true,
-	"container_update":    true,
-	"vulnerability_found": true,
-	"prune_report":        true,
-	"auto_heal":           true,
-	"test":                true,
-}
-
-// Severities lists the severities the app knows how to render.
-var Severities = map[string]bool{
-	"info":     true,
-	"success":  true,
-	"warning":  true,
-	"error":    true,
-	"critical": true,
-}
-
-// Route kinds understood by the iOS PendingRoute enum.
-const (
+	// Route kinds understood by the iOS PendingRoute enum.
 	RouteTab         = "tab"
 	RouteContainer   = "container"
 	RouteImage       = "image"
 	RouteActivities  = "activities"
 	RouteEvents      = "events"
 	RouteEnvironment = "environment"
+
+	// AndroidChannelID is the notification channel the Android app creates for
+	// Arcane alerts.
+	AndroidChannelID = "arcane"
 )
 
 var (
+	// EventTypes mirrors Arcane's NotificationEventType values (plus "test").
+	EventTypes = map[string]bool{
+		"image_update":        true,
+		"container_update":    true,
+		"vulnerability_found": true,
+		"prune_report":        true,
+		"auto_heal":           true,
+		"test":                true,
+	}
+
+	// Severities lists the severities the app knows how to render.
+	Severities = map[string]bool{
+		"info":     true,
+		"success":  true,
+		"warning":  true,
+		"error":    true,
+		"critical": true,
+	}
+
 	// IDPattern matches opaque relay identifiers (channels, installations, recipients, environments).
 	IDPattern      = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 	eventIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
 	tabPattern     = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
-)
 
-// Errors returned by Parse and BuildAPNSPayload.
-var (
+	// Errors returned by Parse and BuildAPNSPayload.
 	ErrInvalid      = errors.New("invalid envelope")
 	ErrPayloadLimit = errors.New("push payload exceeds 4096 bytes")
 )
-
-// Resource identifies the object an event is about.
-type Resource struct {
-	Kind string `json:"kind"`
-	ID   string `json:"id"`
-	Name string `json:"name,omitempty"`
-}
-
-// Route is the typed deep link the app should open on tap.
-type Route struct {
-	Kind          string `json:"kind"`
-	Tab           string `json:"tab,omitempty"`
-	EnvironmentID string `json:"environmentId,omitempty"`
-	ID            string `json:"id,omitempty"`
-}
-
-// Envelope is the v1 signed event body sent by the manager.
-type Envelope struct {
-	Version         int       `json:"v"`
-	EventID         string    `json:"eventId"`
-	OccurredAt      time.Time `json:"occurredAt"`
-	Type            string    `json:"type"`
-	Severity        string    `json:"severity"`
-	EnvironmentID   string    `json:"environmentId"`
-	EnvironmentName string    `json:"environmentName"`
-	Resource        *Resource `json:"resource,omitempty"`
-	Title           string    `json:"title"`
-	Body            string    `json:"body"`
-	Route           Route     `json:"route"`
-	ChannelID       string    `json:"channelId"`
-	RecipientIDs    []string  `json:"recipientIds"`
-}
 
 // Parse decodes and validates a raw envelope body.
 func Parse(raw []byte, now time.Time, maxAge time.Duration) (*Envelope, error) {
@@ -222,44 +287,6 @@ func (r Route) Validate() error {
 	return nil
 }
 
-// APNSAlert is the aps.alert dictionary.
-type APNSAlert struct {
-	Title string `json:"title"`
-	Body  string `json:"body"`
-}
-
-// APS is the Apple-defined portion of the payload.
-type APS struct {
-	Alert             APNSAlert `json:"alert"`
-	Sound             string    `json:"sound,omitempty"`
-	ThreadID          string    `json:"thread-id,omitempty"`
-	InterruptionLevel string    `json:"interruption-level,omitempty"`
-	// MutableContent lets the app's notification service extension dedupe
-	// and roll up alerts before they are shown.
-	MutableContent int `json:"mutable-content,omitempty"`
-}
-
-// ArcaneData is the custom portion the app uses for routing.
-type ArcaneData struct {
-	Version         int       `json:"v"`
-	EventID         string    `json:"eventId"`
-	OccurredAt      time.Time `json:"occurredAt"`
-	Type            string    `json:"type"`
-	Severity        string    `json:"severity"`
-	EnvironmentID   string    `json:"environmentId,omitempty"`
-	EnvironmentName string    `json:"environmentName,omitempty"`
-	Resource        *Resource `json:"resource,omitempty"`
-	Route           Route     `json:"route"`
-	ChannelID       string    `json:"channelId"`
-	DedupeKey       string    `json:"dedupeKey"`
-}
-
-// APNSPayload is the full push payload.
-type APNSPayload struct {
-	APS    APS        `json:"aps"`
-	Arcane ArcaneData `json:"arcane"`
-}
-
 // DedupeKey identifies an alert by what it says rather than by its event id,
 // which the manager generates fresh for every send. Repeats of the same alert
 // share a key, so it doubles as the apns-collapse-id (at most 64 bytes) and
@@ -319,35 +346,6 @@ func BuildAPNSPayload(e *Envelope) ([]byte, error) {
 		return nil, ErrPayloadLimit
 	}
 	return b, nil
-}
-
-// AndroidChannelID is the notification channel the Android app creates for
-// Arcane alerts.
-const AndroidChannelID = "arcane"
-
-// FCMData is the data map of an FCM message. FCM only allows string values. The
-// keys follow expo-notifications, which presents data-only messages itself: tag
-// replaces an alert already in the tray, threadIdentifier groups alerts, and body
-// is a JSON object string that the app receives as the notification's data.
-type FCMData struct {
-	Title            string `json:"title"`
-	Message          string `json:"message"`
-	Tag              string `json:"tag"`
-	ThreadIdentifier string `json:"threadIdentifier"`
-	ChannelID        string `json:"channelId"`
-	Body             string `json:"body"`
-}
-
-// FCMBody is the object encoded into FCMData.Body. It mirrors the APNs payload,
-// so the app reads the routing data from "arcane" on both platforms.
-type FCMBody struct {
-	Arcane ArcaneData `json:"arcane"`
-}
-
-// FCMPayload is the stored FCM payload; the FCM client adds the token and
-// Android delivery options when it sends.
-type FCMPayload struct {
-	Data FCMData `json:"data"`
 }
 
 // BuildFCMPayload projects the envelope into a data-only message.

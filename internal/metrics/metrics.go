@@ -14,6 +14,7 @@ import (
 
 // Registry holds all relay metrics.
 type Registry struct {
+	pushStatus          map[string]*atomic.Int64
 	EventsAccepted      atomic.Int64
 	EventsDuplicate     atomic.Int64
 	EventsRejected      atomic.Int64
@@ -26,9 +27,7 @@ type Registry struct {
 	RateLimitHits       atomic.Int64
 	QueueLatencySum     atomic.Int64 // milliseconds
 	QueueLatencyCount   atomic.Int64
-
-	mu         sync.Mutex
-	pushStatus map[string]*atomic.Int64
+	mu                  sync.Mutex
 }
 
 // responseSeries maps each platform to its responses counter, so the APNs series
@@ -71,20 +70,20 @@ func (r *Registry) WriteTo(w io.Writer) (int64, error) {
 		return err
 	}
 	counters := []struct {
+		v    *atomic.Int64
 		name string
 		help string
-		v    *atomic.Int64
 	}{
-		{"relay_events_accepted_total", "Envelopes accepted for delivery.", &r.EventsAccepted},
-		{"relay_events_duplicate_total", "Envelopes ignored as duplicates.", &r.EventsDuplicate},
-		{"relay_events_rejected_total", "Envelopes rejected for validation or auth failures.", &r.EventsRejected},
-		{"relay_deliveries_queued_total", "Per-recipient deliveries queued.", &r.DeliveriesQueued},
-		{"relay_deliveries_sent_total", "Deliveries accepted by the push service.", &r.DeliveriesSent},
-		{"relay_deliveries_retried_total", "Delivery attempts scheduled for retry.", &r.DeliveriesRetried},
-		{"relay_deliveries_failed_total", "Deliveries permanently failed.", &r.DeliveriesFailed},
-		{"relay_deliveries_dropped_total", "Deliveries dropped because the recipient disappeared.", &r.DeliveriesDropped},
-		{"relay_invalid_tokens_removed_total", "Installations removed after the push service reported an invalid token.", &r.InvalidTokenRemoved},
-		{"relay_rate_limit_hits_total", "Requests rejected by rate limiting.", &r.RateLimitHits},
+		{name: "relay_events_accepted_total", help: "Envelopes accepted for delivery.", v: &r.EventsAccepted},
+		{name: "relay_events_duplicate_total", help: "Envelopes ignored as duplicates.", v: &r.EventsDuplicate},
+		{name: "relay_events_rejected_total", help: "Envelopes rejected for validation or auth failures.", v: &r.EventsRejected},
+		{name: "relay_deliveries_queued_total", help: "Per-recipient deliveries queued.", v: &r.DeliveriesQueued},
+		{name: "relay_deliveries_sent_total", help: "Deliveries accepted by the push service.", v: &r.DeliveriesSent},
+		{name: "relay_deliveries_retried_total", help: "Delivery attempts scheduled for retry.", v: &r.DeliveriesRetried},
+		{name: "relay_deliveries_failed_total", help: "Deliveries permanently failed.", v: &r.DeliveriesFailed},
+		{name: "relay_deliveries_dropped_total", help: "Deliveries dropped because the recipient disappeared.", v: &r.DeliveriesDropped},
+		{name: "relay_invalid_tokens_removed_total", help: "Installations removed after the push service reported an invalid token.", v: &r.InvalidTokenRemoved},
+		{name: "relay_rate_limit_hits_total", help: "Requests rejected by rate limiting.", v: &r.RateLimitHits},
 	}
 	for _, c := range counters {
 		if err := write("# HELP %s %s\n# TYPE %s counter\n%s %d\n", c.name, c.help, c.name, c.name, c.v.Load()); err != nil {

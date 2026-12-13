@@ -11,8 +11,8 @@ import (
 	"os"
 	"time"
 
-	kit "go.getarcane.app/kit/pkg"
-	"go.getarcane.app/kit/pkg/signals"
+	kit "kit.getarcane.app"
+	"kit.getarcane.app/signals"
 
 	"github.com/getarcaneapp/apns-relay/internal/apns"
 	"github.com/getarcaneapp/apns-relay/internal/config"

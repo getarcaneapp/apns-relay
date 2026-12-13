@@ -17,26 +17,55 @@ import (
 	"time"
 )
 
-// SignatureHeader carries the base64 signature over the raw request body.
-const SignatureHeader = "X-Arcane-Signature"
+type (
+	// Algorithm names a channel signature scheme.
+	Algorithm string
 
-// PairingTokenPrefix identifies v1 pairing tokens.
-const PairingTokenPrefix = "arcane-pair-v1" //nolint:gosec // format tag, not a credential
+	// PublicKey is an algorithm-tagged verification key.
+	PublicKey struct {
+		ml        *mldsa.PublicKey
+		Algorithm Algorithm
+		ed        ed25519.PublicKey
+	}
 
-// MaxPairingTokenLifetime bounds exp-iat so a manager cannot mint long-lived tokens.
-const MaxPairingTokenLifetime = 10 * time.Minute
+	// PairingClaims is the payload of a pairing token minted by the manager.
+	PairingClaims struct {
+		ChannelID string `json:"channelId"`
+		Subject   string `json:"sub"`
+		Nonce     string `json:"nonce"`
+		IssuedAt  int64  `json:"iat"`
+		ExpiresAt int64  `json:"exp"`
+	}
 
-// Algorithm names a channel signature scheme.
-type Algorithm string
+	// Signer produces signatures; used by tests and as the reference for the manager side.
+	Signer interface {
+		Sign(msg []byte) ([]byte, error)
+	}
 
-// Supported channel algorithms.
-const (
-	AlgEd25519 Algorithm = "ed25519"
-	AlgMLDSA87 Algorithm = "ml-dsa-87"
+	// Ed25519Signer signs with an Ed25519 private key.
+	Ed25519Signer struct{ Key ed25519.PrivateKey }
+
+	// MLDSASigner signs with an ML-DSA-87 private key.
+	MLDSASigner struct{ Key *mldsa.PrivateKey }
 )
 
-// DefaultAlgorithm is used when a registration omits the algorithm.
-const DefaultAlgorithm = AlgEd25519
+const (
+	// SignatureHeader carries the base64 signature over the raw request body.
+	SignatureHeader = "X-Arcane-Signature"
+
+	// PairingTokenPrefix identifies v1 pairing tokens.
+	PairingTokenPrefix = "arcane-pair-v1" //nolint:gosec // format tag, not a credential
+
+	// MaxPairingTokenLifetime bounds exp-iat so a manager cannot mint long-lived tokens.
+	MaxPairingTokenLifetime = 10 * time.Minute
+
+	// Supported channel algorithms.
+	AlgEd25519 Algorithm = "ed25519"
+	AlgMLDSA87 Algorithm = "ml-dsa-87"
+
+	// DefaultAlgorithm is used when a registration omits the algorithm.
+	DefaultAlgorithm = AlgEd25519
+)
 
 // Errors returned by verification helpers.
 var (
@@ -45,13 +74,6 @@ var (
 	ErrTokenExpired = errors.New("pairing token expired")
 	ErrBadAlgorithm = errors.New("unsupported algorithm")
 )
-
-// PublicKey is an algorithm-tagged verification key.
-type PublicKey struct {
-	Algorithm Algorithm
-	ed        ed25519.PublicKey
-	ml        *mldsa.PublicKey
-}
 
 // ParseAlgorithm validates an algorithm name ("" means DefaultAlgorithm).
 func ParseAlgorithm(s string) (Algorithm, error) {
@@ -145,15 +167,6 @@ func decodeBase64(s string) ([]byte, error) {
 	return nil, firstErr
 }
 
-// PairingClaims is the payload of a pairing token minted by the manager.
-type PairingClaims struct {
-	ChannelID string `json:"channelId"`
-	Subject   string `json:"sub"`
-	IssuedAt  int64  `json:"iat"`
-	ExpiresAt int64  `json:"exp"`
-	Nonce     string `json:"nonce"`
-}
-
 // SplitPairingToken parses the token structure without verifying it, returning the
 // unverified claims, the signed payload bytes and the signature.
 //
@@ -199,19 +212,8 @@ func VerifyPairingToken(pub *PublicKey, claims PairingClaims, payload, sig []byt
 	return nil
 }
 
-// Signer produces signatures; used by tests and as the reference for the manager side.
-type Signer interface {
-	Sign(msg []byte) ([]byte, error)
-}
-
-// Ed25519Signer signs with an Ed25519 private key.
-type Ed25519Signer struct{ Key ed25519.PrivateKey }
-
 // Sign implements Signer.
 func (s Ed25519Signer) Sign(msg []byte) ([]byte, error) { return ed25519.Sign(s.Key, msg), nil }
-
-// MLDSASigner signs with an ML-DSA-87 private key.
-type MLDSASigner struct{ Key *mldsa.PrivateKey }
 
 // Sign implements Signer.
 func (s MLDSASigner) Sign(msg []byte) ([]byte, error) { return s.Key.Sign(nil, msg, nil) }

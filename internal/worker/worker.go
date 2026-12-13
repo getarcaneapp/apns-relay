@@ -18,29 +18,31 @@ import (
 	"github.com/getarcaneapp/apns-relay/internal/store"
 )
 
-// Options configures the worker.
-type Options struct {
-	Store        *store.Store
-	Senders      map[string]push.Sender // keyed by installation platform
-	Sealer       *secrets.Sealer
-	Metrics      *metrics.Registry
-	Logger       *slog.Logger
-	Concurrency  int
-	MaxAttempts  int
-	Retention    time.Duration
-	PollInterval time.Duration
-	Lease        time.Duration
-	BatchSize    int
-	BaseBackoff  time.Duration
-	MaxBackoff   time.Duration
-	Now          func() time.Time
-}
+type (
+	// Options configures the worker.
+	Options struct {
+		Store        *store.Store
+		Senders      map[string]push.Sender // keyed by installation platform
+		Sealer       *secrets.Sealer
+		Metrics      *metrics.Registry
+		Logger       *slog.Logger
+		Now          func() time.Time
+		Concurrency  int
+		MaxAttempts  int
+		Retention    time.Duration
+		PollInterval time.Duration
+		Lease        time.Duration
+		BatchSize    int
+		BaseBackoff  time.Duration
+		MaxBackoff   time.Duration
+	}
 
-// Worker claims due deliveries and sends them.
-type Worker struct {
-	o    Options
-	wake chan struct{}
-}
+	// Worker claims due deliveries and sends them.
+	Worker struct {
+		wake chan struct{}
+		o    Options
+	}
+)
 
 // New creates a worker with sensible defaults for unset options.
 func New(o Options) *Worker {

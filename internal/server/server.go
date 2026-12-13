@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	kit "go.getarcane.app/kit/pkg"
+	kit "kit.getarcane.app"
 
 	"github.com/getarcaneapp/apns-relay/internal/apns"
 	"github.com/getarcaneapp/apns-relay/internal/config"
@@ -29,10 +29,92 @@ import (
 	"github.com/getarcaneapp/apns-relay/internal/store"
 )
 
+type (
+	// Options wires the server's collaborators.
+	Options struct {
+		Config  *config.Config
+		Store   *store.Store
+		Sealer  *secrets.Sealer
+		Metrics *metrics.Registry
+		Logger  *slog.Logger
+		// Wake is called after deliveries are enqueued so the worker can pick them up promptly.
+		Wake func()
+		Now  func() time.Time
+	}
+
+	// Server is the HTTP API.
+	Server struct {
+		cfg     *config.Config
+		store   *store.Store
+		sealer  *secrets.Sealer
+		metrics *metrics.Registry
+		log     *slog.Logger
+		wake    func()
+		now     func() time.Time
+
+		ipLimit      *ratelimit.Limiter
+		channelLimit *ratelimit.Limiter
+		installLimit *ratelimit.Limiter
+	}
+
+	statusRecorder struct {
+		http.ResponseWriter
+
+		status int
+	}
+
+	apiError struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+
+	createChannelRequest struct {
+		Algorithm string `json:"algorithm,omitempty"`
+		PublicKey string `json:"publicKey"`
+	}
+
+	revokeChannelRequest struct {
+		ChannelID string    `json:"channelId"`
+		IssuedAt  time.Time `json:"issuedAt"`
+		Nonce     string    `json:"nonce"`
+	}
+
+	createInstallationRequest struct {
+		Platform        string `json:"platform"`
+		APNSEnvironment string `json:"apnsEnvironment"`
+		DeviceToken     string `json:"deviceToken"`
+		AppVersion      string `json:"appVersion"`
+	}
+
+	updateTokenRequest struct {
+		DeviceToken     string `json:"deviceToken"`
+		APNSEnvironment string `json:"apnsEnvironment,omitempty"`
+		AppVersion      string `json:"appVersion,omitempty"`
+	}
+
+	pairRequest struct {
+		PairingToken string `json:"pairingToken"`
+	}
+
+	unpairRequest struct {
+		RecipientID string `json:"recipientId"`
+	}
+
+	testRequest struct {
+		ChannelID   string    `json:"channelId"`
+		IssuedAt    time.Time `json:"issuedAt"`
+		Nonce       string    `json:"nonce"`
+		RecipientID string    `json:"recipientId"`
+		Title       string    `json:"title,omitempty"`
+		Body        string    `json:"body,omitempty"`
+	}
+)
+
 const (
-	maxAppVersionLen  = 64
-	maxSubjectLen     = 128
-	controlRequestAge = 5 * time.Minute
+	maxAppVersionLen     = 64
+	maxSubjectLen        = 128
+	controlRequestAge    = 5 * time.Minute
+	revokeChannelPattern = "DELETE /v1/channels/{id}"
 
 	// FCM registration tokens are ~160 characters today; Google documents no
 	// fixed length, so allow generous headroom.
@@ -44,33 +126,6 @@ var (
 	apnsTokenPattern = regexp.MustCompile(`^[0-9a-fA-F]{32,400}$`)
 	fcmTokenPattern  = regexp.MustCompile(`^[A-Za-z0-9_:-]+$`)
 )
-
-// Options wires the server's collaborators.
-type Options struct {
-	Config  *config.Config
-	Store   *store.Store
-	Sealer  *secrets.Sealer
-	Metrics *metrics.Registry
-	Logger  *slog.Logger
-	// Wake is called after deliveries are enqueued so the worker can pick them up promptly.
-	Wake func()
-	Now  func() time.Time
-}
-
-// Server is the HTTP API.
-type Server struct {
-	cfg     *config.Config
-	store   *store.Store
-	sealer  *secrets.Sealer
-	metrics *metrics.Registry
-	log     *slog.Logger
-	wake    func()
-	now     func() time.Time
-
-	ipLimit      *ratelimit.Limiter
-	channelLimit *ratelimit.Limiter
-	installLimit *ratelimit.Limiter
-}
 
 // New constructs a Server.
 func New(o Options) *Server {
@@ -111,7 +166,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
 
 	mux.HandleFunc("POST /v1/channels", s.handleCreateChannel)
-	mux.HandleFunc("DELETE /v1/channels/{id}", s.handleRevokeChannel)
+	mux.HandleFunc(revokeChannelPattern, s.handleRevokeChannel)
 	mux.HandleFunc("POST /v1/installations", s.handleCreateInstallation)
 	mux.HandleFunc("PUT /v1/installations/{id}/token", s.handleUpdateToken)
 	mux.HandleFunc("DELETE /v1/installations/{id}", s.handleDeleteInstallation)
@@ -143,23 +198,12 @@ func (s *Server) Handler() http.Handler {
 
 // ---- middleware -----------------------------------------------------------
 
-type statusRecorder struct {
-	http.ResponseWriter
-
-	status int
-}
-
 func (r *statusRecorder) WriteHeader(code int) {
 	r.status = code
 	r.ResponseWriter.WriteHeader(code)
 }
 
 // ---- helpers --------------------------------------------------------------
-
-type apiError struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
-}
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -284,6 +328,14 @@ func (s *Server) signedRequest(w http.ResponseWriter, r *http.Request) ([]byte, 
 	return body, ch, true
 }
 
+func (s *Server) allowChannelAlgorithm(w http.ResponseWriter, alg signing.Algorithm) bool {
+	if s.cfg.RequirePQSignatures && alg != signing.AlgMLDSA87 {
+		writeError(w, http.StatusForbidden, "pq_signature_required", "channel must use ml-dsa-87")
+		return false
+	}
+	return true
+}
+
 // channelKey loads an active channel and its verification key, writing the error response on failure.
 func (s *Server) channelKey(w http.ResponseWriter, r *http.Request, id string) (*store.Channel, *signing.PublicKey, bool) {
 	ch, err := s.store.GetChannel(r.Context(), id)
@@ -298,7 +350,13 @@ func (s *Server) channelKey(w http.ResponseWriter, r *http.Request, id string) (
 		writeError(w, http.StatusGone, "channel_revoked", "channel has been revoked")
 		return nil, nil, false
 	}
-	pub, err := signing.NewPublicKey(signing.Algorithm(ch.Algorithm), ch.PublicKey)
+	alg := signing.Algorithm(ch.Algorithm)
+	// Arcane must prove ownership with the old key to retire a legacy channel.
+	legacyRevocation := alg == signing.AlgEd25519 && r.Pattern == revokeChannelPattern
+	if !legacyRevocation && !s.allowChannelAlgorithm(w, alg) {
+		return nil, nil, false
+	}
+	pub, err := signing.NewPublicKey(alg, ch.PublicKey)
 	if err != nil {
 		s.internal(w, r, "decode channel key", err)
 		return nil, nil, false
@@ -344,11 +402,6 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 
 // ---- channels -------------------------------------------------------------
 
-type createChannelRequest struct {
-	Algorithm string `json:"algorithm,omitempty"`
-	PublicKey string `json:"publicKey"`
-}
-
 func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 	if !s.allow(w, s.ipLimit, s.clientIP(r)) {
 		return
@@ -367,6 +420,9 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
+	if !s.allowChannelAlgorithm(w, alg) {
+		return
+	}
 	pub, err := signing.DecodePublicKey(alg, req.PublicKey)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
@@ -378,12 +434,6 @@ func (s *Server) handleCreateChannel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, kit.Ternary(created, http.StatusCreated, http.StatusOK), map[string]any{"channelId": ch.ID, "algorithm": ch.Algorithm, "createdAt": ch.CreatedAt.UTC()})
-}
-
-type revokeChannelRequest struct {
-	ChannelID string    `json:"channelId"`
-	IssuedAt  time.Time `json:"issuedAt"`
-	Nonce     string    `json:"nonce"`
 }
 
 func (s *Server) handleRevokeChannel(w http.ResponseWriter, r *http.Request) {
@@ -412,13 +462,6 @@ func (s *Server) handleRevokeChannel(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---- installations --------------------------------------------------------
-
-type createInstallationRequest struct {
-	Platform        string `json:"platform"`
-	APNSEnvironment string `json:"apnsEnvironment"`
-	DeviceToken     string `json:"deviceToken"`
-	AppVersion      string `json:"appVersion"`
-}
 
 // validateInstallationFields checks the fields for the given platform and returns
 // the device token in the form it is stored: APNs tokens are lowercased hex, FCM
@@ -494,12 +537,6 @@ func (s *Server) handleCreateInstallation(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusCreated, map[string]any{"installationId": id, "installationSecret": secret})
 }
 
-type updateTokenRequest struct {
-	DeviceToken     string `json:"deviceToken"`
-	APNSEnvironment string `json:"apnsEnvironment,omitempty"`
-	AppVersion      string `json:"appVersion,omitempty"`
-}
-
 func (s *Server) handleUpdateToken(w http.ResponseWriter, r *http.Request) {
 	in, ok := s.authInstallation(w, r)
 	if !ok {
@@ -544,10 +581,6 @@ func (s *Server) handleDeleteInstallation(w http.ResponseWriter, r *http.Request
 }
 
 // ---- pairing --------------------------------------------------------------
-
-type pairRequest struct {
-	PairingToken string `json:"pairingToken"`
-}
 
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	in, ok := s.authInstallation(w, r)
@@ -596,10 +629,6 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.store.TouchInstallation(r.Context(), in.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"recipientId": b.RecipientID, "channelId": b.ChannelID})
-}
-
-type unpairRequest struct {
-	RecipientID string `json:"recipientId"`
 }
 
 func (s *Server) handleUnpair(w http.ResponseWriter, r *http.Request) {
@@ -704,15 +733,6 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request, ch *store.Chann
 }
 
 // ---- test -----------------------------------------------------------------
-
-type testRequest struct {
-	ChannelID   string    `json:"channelId"`
-	IssuedAt    time.Time `json:"issuedAt"`
-	Nonce       string    `json:"nonce"`
-	RecipientID string    `json:"recipientId"`
-	Title       string    `json:"title,omitempty"`
-	Body        string    `json:"body,omitempty"`
-}
 
 func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
 	body, ch, ok := s.signedRequest(w, r)

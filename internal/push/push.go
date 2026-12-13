@@ -3,27 +3,39 @@ package push
 
 import (
 	"context"
+	"net"
+	"net/http"
 	"time"
 )
 
-// Platforms an installation can register for.
-const (
-	PlatformAPNS = "apns"
-	PlatformFCM  = "fcm"
+type (
+	// Notification is a single push request.
+	Notification struct {
+		Expiration  time.Time
+		DeviceToken string
+		// Environment is the APNs environment (sandbox or production); empty for FCM.
+		Environment string
+		CollapseID  string
+		Payload     []byte
+	}
+
+	// Outcome classifies a push service response for the delivery worker.
+	Outcome int
+
+	// Result describes what the push service said.
+	Result struct {
+		Reason string
+		// ID is the service's message id (apns-id or the FCM message name).
+		ID         string
+		Outcome    Outcome
+		StatusCode int
+	}
+
+	// Sender is implemented by each platform's live client and log-only client.
+	Sender interface {
+		Send(ctx context.Context, n Notification) (Result, error)
+	}
 )
-
-// Notification is a single push request.
-type Notification struct {
-	DeviceToken string
-	// Environment is the APNs environment (sandbox or production); empty for FCM.
-	Environment string
-	Payload     []byte
-	CollapseID  string
-	Expiration  time.Time
-}
-
-// Outcome classifies a push service response for the delivery worker.
-type Outcome int
 
 const (
 	// OutcomeSent means the push service accepted the notification.
@@ -34,18 +46,25 @@ const (
 	OutcomeInvalidToken
 	// OutcomeFailed means a permanent, non-token failure.
 	OutcomeFailed
+
+	// Platforms an installation can register for.
+	PlatformAPNS = "apns"
+	PlatformFCM  = "fcm"
 )
 
-// Result describes what the push service said.
-type Result struct {
-	Outcome    Outcome
-	StatusCode int
-	Reason     string
-	// ID is the service's message id (apns-id or the FCM message name).
-	ID string
-}
-
-// Sender is implemented by each platform's live client and log-only client.
-type Sender interface {
-	Send(ctx context.Context, n Notification) (Result, error)
+// NewHTTPClient keeps Go's default TLS groups so providers can negotiate hybrid ML-KEM.
+func NewHTTPClient() *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          16,
+			MaxIdleConnsPerHost:   16,
+			IdleConnTimeout:       10 * time.Minute,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: time.Second,
+			DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		},
+		Timeout: 30 * time.Second,
+	}
 }

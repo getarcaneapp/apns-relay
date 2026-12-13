@@ -22,12 +22,121 @@ import (
 	"strings"
 	"time"
 
-	kit "go.getarcane.app/kit/pkg"
 	"go.yaml.in/yaml/v4"
+
+	kit "kit.getarcane.app"
 )
 
-// Defaults applied when neither the file nor the environment sets a value.
+type (
+	// APNSMode controls how deliveries leave the relay.
+	APNSMode string
+
+	// FCMMode controls whether and how Android deliveries leave the relay.
+	FCMMode string
+
+	// File is the YAML schema. All fields are optional; unset fields keep defaults.
+	File struct {
+		Listen              string `yaml:"listen"`
+		DatabasePath        string `yaml:"database_path"`
+		EncryptionKey       string `yaml:"encryption_key"`
+		EncryptionKeyFile   string `yaml:"encryption_key_file"`
+		MaxEnvelopeAge      string `yaml:"max_envelope_age"`
+		MaxBodyBytes        *int64 `yaml:"max_body_bytes"`
+		Workers             *int   `yaml:"workers"`
+		MaxAttempts         *int   `yaml:"max_attempts"`
+		Retention           string `yaml:"retention"`
+		TrustProxyHeaders   *bool  `yaml:"trust_proxy_headers"`
+		RequirePQSignatures *bool  `yaml:"require_pq_signatures"`
+		Log                 struct {
+			Level  string `yaml:"level"`
+			Format string `yaml:"format"`
+		} `yaml:"log"`
+		RateLimits struct {
+			IPPerMinute           *int `yaml:"ip_per_minute"`
+			ChannelPerMinute      *int `yaml:"channel_per_minute"`
+			InstallationPerMinute *int `yaml:"installation_per_minute"`
+		} `yaml:"rate_limits"`
+		APNS struct {
+			Mode          string `yaml:"mode"`
+			KeyID         string `yaml:"key_id"`
+			TeamID        string `yaml:"team_id"`
+			Topic         string `yaml:"topic"`
+			Key           string `yaml:"key"`
+			KeyFile       string `yaml:"key_file"`
+			SandboxURL    string `yaml:"sandbox_url"`
+			ProductionURL string `yaml:"production_url"`
+		} `yaml:"apns"`
+		FCM struct {
+			Mode               string `yaml:"mode"`
+			ProjectID          string `yaml:"project_id"`
+			ServiceAccount     string `yaml:"service_account"`
+			ServiceAccountFile string `yaml:"service_account_file"`
+			TokenURL           string `yaml:"token_url"`
+			BaseURL            string `yaml:"base_url"`
+		} `yaml:"fcm"`
+	}
+
+	// APNS holds Apple Push Notification service credentials.
+	APNS struct {
+		Mode          APNSMode
+		KeyID         string
+		TeamID        string
+		Topic         string
+		PrivateKey    *ecdsa.PrivateKey
+		SandboxURL    string
+		ProductionURL string
+	}
+
+	// FCM holds Firebase Cloud Messaging service-account credentials.
+	FCM struct {
+		Mode        FCMMode
+		ProjectID   string
+		ClientEmail string
+		PrivateKey  *rsa.PrivateKey
+		// TokenURL is where access tokens are fetched; overriding it (e.g. for a test
+		// server) leaves TokenAudience, the service account's token_uri, unchanged.
+		TokenURL      string
+		TokenAudience string
+		BaseURL       string
+	}
+
+	// RateLimits are token-bucket parameters per minute.
+	RateLimits struct {
+		IPPerMinute           int
+		ChannelPerMinute      int
+		InstallationPerMinute int
+	}
+
+	// Config is the fully resolved relay configuration.
+	Config struct {
+		FCM                 FCM
+		APNS                APNS
+		LogFormat           string
+		DatabasePath        string
+		ListenAddr          string
+		EncryptionKey       []byte
+		RateLimits          RateLimits
+		MaxAttempts         int
+		LogLevel            slog.Level
+		Retention           time.Duration
+		Workers             int
+		MaxBodyBytes        int64
+		MaxEnvelopeAge      time.Duration
+		TrustProxyHeaders   bool
+		RequirePQSignatures bool
+	}
+
+	// ServiceAccount is the subset of a Google service-account JSON key the relay needs.
+	ServiceAccount struct {
+		PrivateKey  *rsa.PrivateKey
+		ProjectID   string
+		ClientEmail string
+		TokenURI    string
+	}
+)
+
 const (
+	// Defaults applied when neither the file nor the environment sets a value.
 	DefaultListenAddr     = ":3554"
 	DefaultDatabasePath   = "./data/relay.db"
 	DefaultMaxEnvelopeAge = 5 * time.Minute
@@ -46,22 +155,12 @@ const (
 	FCMTokenURL = "https://oauth2.googleapis.com/token"
 	// FCMBaseURL is the FCM HTTP v1 API host.
 	FCMBaseURL = "https://fcm.googleapis.com"
-)
 
-// APNSMode controls how deliveries leave the relay.
-type APNSMode string
-
-const (
 	// APNSModeLive sends to Apple.
 	APNSModeLive APNSMode = "live"
 	// APNSModeLog logs deliveries instead of sending them (local development only).
 	APNSModeLog APNSMode = "log"
-)
 
-// FCMMode controls whether and how Android deliveries leave the relay.
-type FCMMode string
-
-const (
 	// FCMModeDisabled rejects FCM installations (the default).
 	FCMModeDisabled FCMMode = "disabled"
 	// FCMModeLive sends to Google.
@@ -70,98 +169,8 @@ const (
 	FCMModeLog FCMMode = "log"
 )
 
-// File is the YAML schema. All fields are optional; unset fields keep defaults.
-type File struct {
-	Listen            string `yaml:"listen"`
-	DatabasePath      string `yaml:"database_path"`
-	EncryptionKey     string `yaml:"encryption_key"`
-	EncryptionKeyFile string `yaml:"encryption_key_file"`
-	MaxEnvelopeAge    string `yaml:"max_envelope_age"`
-	MaxBodyBytes      *int64 `yaml:"max_body_bytes"`
-	Workers           *int   `yaml:"workers"`
-	MaxAttempts       *int   `yaml:"max_attempts"`
-	Retention         string `yaml:"retention"`
-	TrustProxyHeaders *bool  `yaml:"trust_proxy_headers"`
-	Log               struct {
-		Level  string `yaml:"level"`
-		Format string `yaml:"format"`
-	} `yaml:"log"`
-	RateLimits struct {
-		IPPerMinute           *int `yaml:"ip_per_minute"`
-		ChannelPerMinute      *int `yaml:"channel_per_minute"`
-		InstallationPerMinute *int `yaml:"installation_per_minute"`
-	} `yaml:"rate_limits"`
-	APNS struct {
-		Mode          string `yaml:"mode"`
-		KeyID         string `yaml:"key_id"`
-		TeamID        string `yaml:"team_id"`
-		Topic         string `yaml:"topic"`
-		Key           string `yaml:"key"`
-		KeyFile       string `yaml:"key_file"`
-		SandboxURL    string `yaml:"sandbox_url"`
-		ProductionURL string `yaml:"production_url"`
-	} `yaml:"apns"`
-	FCM struct {
-		Mode               string `yaml:"mode"`
-		ProjectID          string `yaml:"project_id"`
-		ServiceAccount     string `yaml:"service_account"`
-		ServiceAccountFile string `yaml:"service_account_file"`
-		TokenURL           string `yaml:"token_url"`
-		BaseURL            string `yaml:"base_url"`
-	} `yaml:"fcm"`
-}
-
-// APNS holds Apple Push Notification service credentials.
-type APNS struct {
-	Mode          APNSMode
-	KeyID         string
-	TeamID        string
-	Topic         string
-	PrivateKey    *ecdsa.PrivateKey
-	SandboxURL    string
-	ProductionURL string
-}
-
-// FCM holds Firebase Cloud Messaging service-account credentials.
-type FCM struct {
-	Mode        FCMMode
-	ProjectID   string
-	ClientEmail string
-	PrivateKey  *rsa.PrivateKey
-	// TokenURL is where access tokens are fetched; overriding it (e.g. for a test
-	// server) leaves TokenAudience, the service account's token_uri, unchanged.
-	TokenURL      string
-	TokenAudience string
-	BaseURL       string
-}
-
 // Enabled reports whether the relay accepts and delivers to FCM installations.
 func (f FCM) Enabled() bool { return f.Mode != FCMModeDisabled }
-
-// RateLimits are token-bucket parameters per minute.
-type RateLimits struct {
-	IPPerMinute           int
-	ChannelPerMinute      int
-	InstallationPerMinute int
-}
-
-// Config is the fully resolved relay configuration.
-type Config struct {
-	ListenAddr        string
-	DatabasePath      string
-	EncryptionKey     []byte
-	MaxEnvelopeAge    time.Duration
-	MaxBodyBytes      int64
-	Workers           int
-	MaxAttempts       int
-	Retention         time.Duration
-	TrustProxyHeaders bool
-	LogLevel          slog.Level
-	LogFormat         string
-	RateLimits        RateLimits
-	APNS              APNS
-	FCM               FCM
-}
 
 // Load reads the YAML file at path (if non-empty) and applies environment overrides.
 func Load(path string) (*Config, error) {
@@ -239,11 +248,13 @@ func resolve(f File, getenv func(string) string, readFile func(string) ([]byte, 
 	}
 
 	for _, it := range []struct {
-		env, file, name string
-		dst             *time.Duration
+		dst  *time.Duration
+		env  string
+		file string
+		name string
 	}{
-		{"RELAY_MAX_ENVELOPE_AGE", f.MaxEnvelopeAge, "max_envelope_age", &cfg.MaxEnvelopeAge},
-		{"RELAY_RETENTION", f.Retention, "retention", &cfg.Retention},
+		{env: "RELAY_MAX_ENVELOPE_AGE", file: f.MaxEnvelopeAge, name: "max_envelope_age", dst: &cfg.MaxEnvelopeAge},
+		{env: "RELAY_RETENTION", file: f.Retention, name: "retention", dst: &cfg.Retention},
 	} {
 		v := str(it.env, it.file, "")
 		if v == "" {
@@ -266,14 +277,19 @@ func resolve(f File, getenv func(string) string, readFile func(string) ([]byte, 
 		intSetting(getenv, "RELAY_RATE_LIMIT_INSTALLATION_PER_MINUTE", f.RateLimits.InstallationPerMinute, &cfg.RateLimits.InstallationPerMinute, 1, 1<<30),
 	)
 
-	cfg.TrustProxyHeaders = kit.FromPtr(f.TrustProxyHeaders)
-	if v := getenv("RELAY_TRUST_PROXY_HEADERS"); v != "" {
+	boolSetting := func(env string, file *bool) bool {
+		v := getenv(env)
+		if v == "" {
+			return kit.FromPtr(file)
+		}
 		b, ok := kit.ParseBool(v)
 		if !ok {
-			failf("RELAY_TRUST_PROXY_HEADERS: invalid value %q", v)
+			failf("%s: invalid value %q", env, v)
 		}
-		cfg.TrustProxyHeaders = b
+		return b
 	}
+	cfg.TrustProxyHeaders = boolSetting("RELAY_TRUST_PROXY_HEADERS", f.TrustProxyHeaders)
+	cfg.RequirePQSignatures = boolSetting("RELAY_REQUIRE_PQ_SIGNATURES", f.RequirePQSignatures)
 	if v := str("RELAY_LOG_LEVEL", f.Log.Level, ""); v != "" {
 		if err := cfg.LogLevel.UnmarshalText([]byte(v)); err != nil {
 			failf("log.level: invalid value %q", v)
@@ -410,14 +426,6 @@ func ParseP8(pemBytes []byte) (*ecdsa.PrivateKey, error) {
 		return nil, errors.New("APNs key: not an ECDSA private key (APNs requires ES256 / P-256)")
 	}
 	return pk, nil
-}
-
-// ServiceAccount is the subset of a Google service-account JSON key the relay needs.
-type ServiceAccount struct {
-	ProjectID   string
-	ClientEmail string
-	TokenURI    string
-	PrivateKey  *rsa.PrivateKey
 }
 
 // ParseServiceAccount parses a Google service-account JSON key file.

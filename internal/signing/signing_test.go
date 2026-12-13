@@ -10,9 +10,9 @@ import (
 )
 
 type keypair struct {
-	alg    Algorithm
-	pub    *PublicKey
 	signer Signer
+	pub    *PublicKey
+	alg    Algorithm
 }
 
 func keypairs(t *testing.T) []keypair {
@@ -31,8 +31,8 @@ func keypairs(t *testing.T) []keypair {
 		t.Fatal(err)
 	}
 	return []keypair{
-		{AlgEd25519, ed, Ed25519Signer{edPriv}},
-		{AlgMLDSA87, ml, MLDSASigner{mlPriv}},
+		{alg: AlgEd25519, pub: ed, signer: Ed25519Signer{edPriv}},
+		{alg: AlgMLDSA87, pub: ml, signer: MLDSASigner{mlPriv}},
 	}
 }
 

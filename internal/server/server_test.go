@@ -29,13 +29,52 @@ import (
 	"github.com/getarcaneapp/apns-relay/internal/worker"
 )
 
-// fakeSender records sends and answers with a configurable status/reason.
-type fakeSender struct {
-	status atomic.Int32
-	reason atomic.Value
-	sent   atomic.Int32
-	last   atomic.Value // push.Notification
-}
+type (
+	// fakeSender records sends and answers with a configurable status/reason.
+	fakeSender struct {
+		reason atomic.Value
+		last   atomic.Value // push.Notification
+		status atomic.Int32
+		sent   atomic.Int32
+	}
+
+	harness struct {
+		now    time.Time
+		t      *testing.T
+		srv    *httptest.Server
+		store  *store.Store
+		worker *worker.Worker
+		apns   *fakeSender
+		fcm    *fakeSender
+		woken  atomic.Int32
+	}
+
+	harnessSettings struct {
+		cfg    *config.Config
+		dbPath string
+	}
+
+	harnessOption func(*harnessSettings)
+
+	resp struct {
+		body map[string]any
+		code int
+	}
+
+	manager struct {
+		alg       signing.Algorithm
+		signer    signing.Signer
+		pubB64    string
+		channelID string
+	}
+
+	device struct {
+		id, secret, recipient string
+	}
+)
+
+// fcmToken looks like a real FCM registration token: mixed case, ':' '-' and '_'.
+var fcmToken = "eXaMpLe-Dev1ce:APA91b" + strings.Repeat("Hq_7-Zk", 20)
 
 func newFakeSender() *fakeSender {
 	f := &fakeSender{}
@@ -60,24 +99,6 @@ func (f *fakeSender) Send(_ context.Context, n push.Notification) (push.Result, 
 		return push.Result{Outcome: push.OutcomeFailed, StatusCode: status, Reason: reason}, nil
 	}
 }
-
-type harness struct {
-	t      *testing.T
-	srv    *httptest.Server
-	store  *store.Store
-	worker *worker.Worker
-	apns   *fakeSender
-	fcm    *fakeSender
-	woken  atomic.Int32
-	now    time.Time
-}
-
-type harnessSettings struct {
-	cfg    *config.Config
-	dbPath string
-}
-
-type harnessOption func(*harnessSettings)
 
 func withFCM(s *harnessSettings) { s.cfg.FCM.Mode = config.FCMModeLog }
 
@@ -126,11 +147,6 @@ func newHarness(t *testing.T, opts ...harnessOption) *harness {
 	return h
 }
 
-type resp struct {
-	code int
-	body map[string]any
-}
-
 func (h *harness) do(method, path string, body any, headers map[string]string) resp {
 	h.t.Helper()
 	var raw []byte
@@ -157,13 +173,6 @@ func (h *harness) do(method, path string, body any, headers map[string]string) r
 		_ = json.Unmarshal(b, &out.body)
 	}
 	return out
-}
-
-type manager struct {
-	alg       signing.Algorithm
-	signer    signing.Signer
-	pubB64    string
-	channelID string
 }
 
 func newManager(t *testing.T, alg signing.Algorithm) *manager {
@@ -200,10 +209,6 @@ func (h *harness) register(m *manager) {
 		h.t.Fatalf("register channel: %d %v", r.code, r.body)
 	}
 	m.channelID = r.body["channelId"].(string)
-}
-
-type device struct {
-	id, secret, recipient string
 }
 
 func (d device) auth() map[string]string {
@@ -329,6 +334,67 @@ func testFullFlow(t *testing.T, alg signing.Algorithm) {
 	raw, hdr = m.signed(t, h.envelope(m, "evt-3", d.recipient))
 	if r = h.do("POST", "/v1/events", raw, hdr); r.code != http.StatusGone {
 		t.Fatalf("post-revoke: %d %v", r.code, r.body)
+	}
+}
+
+func TestRequirePQSignatures(t *testing.T) {
+	dbPath := t.TempDir() + "/relay.db"
+	before := newHarness(t, withDB(dbPath))
+	legacy := newManager(t, signing.AlgEd25519)
+	before.register(legacy)
+
+	h := newHarness(t, withDB(dbPath), func(s *harnessSettings) { s.cfg.RequirePQSignatures = true })
+	for _, req := range []map[string]string{
+		{"publicKey": legacy.pubB64},
+		{"algorithm": "ed25519", "publicKey": legacy.pubB64},
+	} {
+		if r := h.do("POST", "/v1/channels", req, nil); r.code != http.StatusForbidden {
+			t.Fatalf("legacy registration: %d %v", r.code, r.body)
+		}
+	}
+	d := h.enroll(push.PlatformAPNS, strings.Repeat("ab", 32))
+	tok, err := signing.MintPairingToken(legacy.signer, signing.PairingClaims{
+		ChannelID: legacy.channelID,
+		Subject:   "user-1",
+		IssuedAt:  h.now.Unix(),
+		ExpiresAt: h.now.Add(time.Minute).Unix(),
+		Nonce:     "legacy",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := h.do("POST", "/v1/pair", map[string]string{"pairingToken": tok}, d.auth()); r.code != http.StatusForbidden {
+		t.Fatalf("legacy pairing: %d %v", r.code, r.body)
+	}
+	raw, hdr := legacy.signed(t, h.envelope(legacy, "evt-old", "rcp_old"))
+	if r := h.do("POST", "/v1/events", raw, hdr); r.code != http.StatusForbidden {
+		t.Fatalf("legacy event: %d %v", r.code, r.body)
+	}
+
+	// Arcane disables mobile push to retire a bound key before generating its replacement.
+	revoke := map[string]any{"channelId": legacy.channelID, "issuedAt": h.now.UTC(), "nonce": "rotate"}
+	path := "/v1/channels/" + legacy.channelID
+	raw, hdr = newManager(t, signing.AlgEd25519).signed(t, revoke)
+	if r := h.do("DELETE", path, raw, hdr); r.code != http.StatusUnauthorized {
+		t.Fatalf("wrong revocation key: %d %v", r.code, r.body)
+	}
+	raw, hdr = legacy.signed(t, revoke)
+	if r := h.do("POST", "/v1/test", raw, hdr); r.code != http.StatusForbidden {
+		t.Fatalf("legacy test push: %d %v", r.code, r.body)
+	}
+	if r := h.do("DELETE", path, raw, hdr); r.code != http.StatusNoContent {
+		t.Fatalf("legacy revocation: %d %v", r.code, r.body)
+	}
+	if r := h.do("DELETE", path, raw, hdr); r.code != http.StatusGone {
+		t.Fatalf("already revoked: %d %v", r.code, r.body)
+	}
+
+	m := newManager(t, signing.AlgMLDSA87)
+	h.register(m)
+	h.pair(m, &d)
+	raw, hdr = m.signed(t, h.envelope(m, "evt-new", d.recipient))
+	if r := h.do("POST", "/v1/events", raw, hdr); r.code != http.StatusAccepted {
+		t.Fatalf("ML-DSA event: %d %v", r.code, r.body)
 	}
 }
 
@@ -520,9 +586,6 @@ func TestBodyLimit(t *testing.T) {
 		t.Fatalf("expected 413, got %d", r.code)
 	}
 }
-
-// fcmToken looks like a real FCM registration token: mixed case, ':' '-' and '_'.
-var fcmToken = "eXaMpLe-Dev1ce:APA91b" + strings.Repeat("Hq_7-Zk", 20)
 
 func TestFCMFlow(t *testing.T) {
 	h := newHarness(t, withFCM)
