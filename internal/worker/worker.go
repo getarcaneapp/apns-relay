@@ -113,21 +113,29 @@ func (w *Worker) Drain(ctx context.Context) (bool, error) {
 	if len(batch) == 0 {
 		return false, nil
 	}
+	// An invalid token must retire the installation before its next send.
+	byInstallation := make(map[string][]store.Delivery)
+	for _, d := range batch {
+		byInstallation[d.InstallationID] = append(byInstallation[d.InstallationID], d)
+	}
 	sem := make(chan struct{}, w.o.Concurrency)
 	var wg sync.WaitGroup
-	for _, d := range batch {
+	for _, deliveries := range byInstallation {
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
 			wg.Wait()
 			return false, ctx.Err()
 		}
-		wg.Add(1)
-		go func(d store.Delivery) {
-			defer wg.Done()
+		wg.Go(func() {
 			defer func() { <-sem }()
-			w.process(ctx, d)
-		}(d)
+			for _, d := range deliveries {
+				if ctx.Err() != nil {
+					return
+				}
+				w.process(ctx, d)
+			}
+		})
 	}
 	wg.Wait()
 	return len(batch) == w.o.BatchSize, nil
