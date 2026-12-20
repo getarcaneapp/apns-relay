@@ -143,6 +143,9 @@ func (w *Worker) Drain(ctx context.Context) (bool, error) {
 
 func (w *Worker) process(ctx context.Context, d store.Delivery) {
 	log := w.o.Logger.With("deliveryId", d.ID, "eventId", d.EventID, "channelId", d.ChannelID)
+	if d.ActivityEvent != "" {
+		log = log.With("recipientRef", push.RecipientRef(d.RecipientID), "activityEvent", d.ActivityEvent)
+	}
 	if d.Attempts == 0 {
 		w.o.Metrics.ObserveQueueLatency(w.o.Now().Sub(d.CreatedAt).Milliseconds())
 	}

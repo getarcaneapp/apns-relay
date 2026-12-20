@@ -50,6 +50,7 @@ type (
 	}
 
 	harnessSettings struct {
+		logger *slog.Logger
 		cfg    *config.Config
 		dbPath string
 	}
@@ -110,6 +111,7 @@ func withDB(path string) harnessOption {
 func newHarness(t *testing.T, opts ...harnessOption) *harness {
 	t.Helper()
 	settings := &harnessSettings{
+		logger: slog.New(slog.DiscardHandler),
 		cfg: &config.Config{
 			MaxEnvelopeAge: 5 * time.Minute,
 			MaxBodyBytes:   64 * 1024,
@@ -135,10 +137,10 @@ func newHarness(t *testing.T, opts ...harnessOption) *harness {
 	if cfg.FCM.Enabled() {
 		senders[push.PlatformFCM] = h.fcm
 	}
-	h.worker = worker.New(worker.Options{Store: st, Senders: senders, Sealer: sealer, Metrics: reg, Logger: slog.New(slog.DiscardHandler), MaxAttempts: 3})
+	h.worker = worker.New(worker.Options{Store: st, Senders: senders, Sealer: sealer, Metrics: reg, Logger: settings.logger, MaxAttempts: 3})
 	s := server.New(server.Options{
 		Config: cfg, Store: st, Sealer: sealer, Metrics: reg,
-		Logger: slog.New(slog.DiscardHandler),
+		Logger: settings.logger,
 		Wake:   func() { h.woken.Add(1) },
 		Now:    func() time.Time { return h.now },
 	})

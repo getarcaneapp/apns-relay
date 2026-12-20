@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -10,6 +11,10 @@ import (
 	"github.com/getarcaneapp/apns-relay/internal/secrets"
 	"github.com/getarcaneapp/apns-relay/internal/store"
 )
+
+type activitySkips struct {
+	unsupported, missingStart, missingActivity []string
+}
 
 func (s *Server) handleActivityToken(w http.ResponseWriter, r *http.Request) {
 	in, ok := s.authInstallation(w, r)
@@ -64,5 +69,41 @@ func (s *Server) handleActivityToken(w http.ResponseWriter, r *http.Request) {
 		s.internal(w, r, "change activity token", err)
 		return
 	}
+	kind := "push_to_start"
+	if req.All {
+		kind = "all"
+	} else if req.ActivityID != "" {
+		kind = "activity"
+	}
+	s.log.InfoContext(r.Context(), "live activity token", "recipientRef", push.RecipientRef(req.RecipientID), "method", r.Method, "tokenKind", kind)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *activitySkips) add(rc store.Recipient, event string) {
+	ref := push.RecipientRef(rc.RecipientID)
+	switch {
+	case rc.Platform != push.PlatformAPNS:
+		a.unsupported = append(a.unsupported, ref)
+	case event == "start":
+		a.missingStart = append(a.missingStart, ref)
+	default:
+		a.missingActivity = append(a.missingActivity, ref)
+	}
+}
+
+func (a *activitySkips) logger(log *slog.Logger, event string) *slog.Logger {
+	if event == "" {
+		return log
+	}
+	log = log.With("activityEvent", event)
+	if len(a.unsupported) > 0 {
+		log = log.With("unsupportedDevices", a.unsupported)
+	}
+	if len(a.missingStart) > 0 {
+		log = log.With("missingStartTokens", a.missingStart)
+	}
+	if len(a.missingActivity) > 0 {
+		log = log.With("missingActivityTokens", a.missingActivity)
+	}
+	return log
 }

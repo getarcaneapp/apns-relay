@@ -695,11 +695,15 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request, ch *store.Chann
 	known := make(map[string]bool, len(recipients))
 	deliveries := make([]store.NewDelivery, 0, len(recipients))
 	skipped := 0
+	var skippedActivities activitySkips
 	for _, rc := range recipients {
 		known[rc.RecipientID] = true
 		payload, ok := payloads[rc.Platform]
 		if !ok || (env.LiveActivity != nil && !rc.HasActivityToken) {
 			skipped++
+			if env.LiveActivity != nil {
+				skippedActivities.add(rc, activity.Event)
+			}
 			continue
 		}
 		deliveries = append(deliveries, store.NewDelivery{
@@ -727,7 +731,7 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request, ch *store.Chann
 	}
 	s.metrics.EventsAccepted.Add(1)
 	s.metrics.DeliveriesQueued.Add(int64(len(deliveries)))
-	s.log.InfoContext(r.Context(), "event accepted",
+	skippedActivities.logger(s.log, activity.Event).InfoContext(r.Context(), "event accepted",
 		"channelId", ch.ID,
 		"eventId", env.EventID,
 		"type", env.Type,

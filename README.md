@@ -60,8 +60,8 @@ An ordinary notification token can't start or update an activity.
 
 ### Register tokens from the app
 
-Arcane opts in only with **All Activities**, push notifications and iOS Live
-Activities enabled. Switching back to **User Initiated** sends `DELETE` with
+Arcane needs push notifications and Live Activities enabled in the app and iOS.
+Turning off Live Activities sends `DELETE` with
 `{"recipientId":"rcp_1","all":true}` to remove all ActivityKit tokens for that
 pairing without disabling normal alerts.
 
@@ -81,6 +81,19 @@ After pairing, send `PUT /v1/installations/{id}/live-activity-tokens` with
   with the same JSON identifiers but no `pushToken`. Both operations return `204`.
   Tokens are encrypted and scoped to the pairing. An accepted end or invalid token
   removes only that token. Unpairing removes all its tokens.
+
+### Trace a skipped Live Activity
+
+Match the last eight characters of the phone’s recipient ID to `recipientRef`
+in the relay’s token and worker logs. In an `event accepted` entry, check
+`activityEvent` and the lists of affected recipient references.
+
+- `missingStartTokens` means the pairing lacks a push-to-start token.
+- `missingActivityTokens` means an update or end lacks a token for that specific activity.
+- `unsupportedDevices` identifies non-APNs recipients.
+
+A successful token PUT confirms storage for that pairing. Check the worker log
+for the same `eventId` to see whether APNs accepted a queued delivery.
 
 ### Send events from the manager
 

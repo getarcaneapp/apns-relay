@@ -70,3 +70,7 @@ func NewHTTPClient() *http.Client {
 		Timeout: 30 * time.Second,
 	}
 }
+
+func RecipientRef(id string) string {
+	return id[max(0, len(id)-8):]
+}

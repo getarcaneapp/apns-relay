@@ -3,6 +3,7 @@ package server_test
 import (
 	"bytes"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"testing"
@@ -13,7 +14,10 @@ import (
 )
 
 func TestLiveActivityFlow(t *testing.T) {
-	h := newHarness(t, withFCM)
+	var logs bytes.Buffer
+	h := newHarness(t, withFCM, func(s *harnessSettings) {
+		s.logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	})
 	m := newManager(t, signing.AlgMLDSA87)
 	h.register(m)
 	deviceToken := strings.Repeat("ab", 32)
@@ -142,6 +146,28 @@ func TestLiveActivityFlow(t *testing.T) {
 	before := h.apns.sent.Load()
 	if _, err := h.worker.Drain(t.Context()); err != nil || h.apns.sent.Load() != before {
 		t.Fatalf("unpaired activity must not send: %v", err)
+	}
+	h.srv.Close()
+	checkActivityTrace(t, logs.String(), d, android, deviceToken, startToken, updateToken)
+}
+
+func checkActivityTrace(t *testing.T, trace string, d, android device, tokens ...string) {
+	t.Helper()
+	ref := d.recipient[len(d.recipient)-8:]
+	for _, field := range []string{
+		`"activityEvent":"start"`, `"activityEvent":"update"`, `"activityEvent":"end"`,
+		`"recipientRef":"` + ref + `"`, `"tokenKind":"push_to_start"`, `"tokenKind":"activity"`,
+		`"missingStartTokens":["` + ref + `"]`, `"missingActivityTokens":["` + ref + `"]`,
+		`"unsupportedDevices":["` + android.recipient[len(android.recipient)-8:] + `"]`,
+	} {
+		if !strings.Contains(trace, field) {
+			t.Errorf("missing Live Activity log field %s", field)
+		}
+	}
+	for _, value := range append(tokens, d.recipient, d.secret) {
+		if strings.Contains(trace, value) {
+			t.Fatal("Live Activity logs exposed credentials or a full recipient ID")
+		}
 	}
 }
 
