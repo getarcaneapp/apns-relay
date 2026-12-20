@@ -15,8 +15,10 @@ type (
 		DeviceToken string
 		// Environment is the APNs environment (sandbox or production); empty for FCM.
 		Environment string
-		CollapseID  string
-		Payload     []byte
+		// ActivityEvent is start, update or end for an ActivityKit push; empty for alerts.
+		ActivityEvent string
+		CollapseID    string
+		Payload       []byte
 	}
 
 	// Outcome classifies a push service response for the delivery worker.
@@ -42,7 +44,7 @@ const (
 	OutcomeSent Outcome = iota
 	// OutcomeRetry means a transient failure; try again later.
 	OutcomeRetry
-	// OutcomeInvalidToken means the device token is dead; remove the installation.
+	// OutcomeInvalidToken means the targeted token is no longer usable.
 	OutcomeInvalidToken
 	// OutcomeFailed means a permanent, non-token failure.
 	OutcomeFailed

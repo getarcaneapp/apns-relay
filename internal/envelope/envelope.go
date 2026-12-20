@@ -33,19 +33,20 @@ type (
 
 	// Envelope is the v1 signed event body sent by the manager.
 	Envelope struct {
-		OccurredAt      time.Time `json:"occurredAt"`
-		Resource        *Resource `json:"resource,omitempty"`
-		Route           Route     `json:"route"`
-		EnvironmentName string    `json:"environmentName"`
-		Severity        string    `json:"severity"`
-		EnvironmentID   string    `json:"environmentId"`
-		Type            string    `json:"type"`
-		Title           string    `json:"title"`
-		Body            string    `json:"body"`
-		EventID         string    `json:"eventId"`
-		ChannelID       string    `json:"channelId"`
-		RecipientIDs    []string  `json:"recipientIds"`
-		Version         int       `json:"v"`
+		OccurredAt      time.Time     `json:"occurredAt"`
+		Resource        *Resource     `json:"resource,omitempty"`
+		LiveActivity    *LiveActivity `json:"liveActivity,omitempty"`
+		Route           Route         `json:"route"`
+		EnvironmentName string        `json:"environmentName"`
+		Severity        string        `json:"severity"`
+		EnvironmentID   string        `json:"environmentId"`
+		Type            string        `json:"type"`
+		Title           string        `json:"title"`
+		Body            string        `json:"body"`
+		EventID         string        `json:"eventId"`
+		ChannelID       string        `json:"channelId"`
+		RecipientIDs    []string      `json:"recipientIds"`
+		Version         int           `json:"v"`
 	}
 
 	// APNSAlert is the aps.alert dictionary.
@@ -116,7 +117,7 @@ const (
 	// Version is the only envelope version the relay accepts.
 	Version = 1
 
-	// MaxAPNSPayloadBytes is Apple's hard limit for alert pushes.
+	// MaxAPNSPayloadBytes is Apple's hard limit for alerts and Live Activities.
 	MaxAPNSPayloadBytes = 4096
 
 	// MaxFCMPayloadBytes is Google's limit for the data portion of a message.
@@ -191,6 +192,19 @@ func Parse(raw []byte, now time.Time, maxAge time.Duration) (*Envelope, error) {
 	return &env, nil
 }
 
+func (e *Envelope) validateType() error {
+	if e.Type == "live_activity" {
+		return e.LiveActivity.validate()
+	}
+	if !EventTypes[e.Type] {
+		return fmt.Errorf("type %q is not supported", e.Type)
+	}
+	if e.LiveActivity != nil {
+		return errors.New("liveActivity requires type live_activity")
+	}
+	return nil
+}
+
 // Validate checks structural limits and freshness.
 func (e *Envelope) Validate(now time.Time, maxAge time.Duration) error {
 	var problems []string
@@ -213,10 +227,10 @@ func (e *Envelope) Validate(now time.Time, maxAge time.Duration) error {
 			add("occurredAt is in the future")
 		}
 	}
-	if !EventTypes[e.Type] {
-		add("type %q is not supported", e.Type)
+	if err := e.validateType(); err != nil {
+		add("%v", err)
 	}
-	if !Severities[e.Severity] {
+	if (e.LiveActivity == nil || e.Severity != "") && !Severities[e.Severity] {
 		add("severity %q is not supported", e.Severity)
 	}
 	if !IDPattern.MatchString(e.ChannelID) {
@@ -239,14 +253,18 @@ func (e *Envelope) Validate(now time.Time, maxAge time.Duration) error {
 			add("resource.name exceeds %d characters", MaxResourceNameLen)
 		}
 	}
-	if strings.TrimSpace(e.Title) == "" || utf8.RuneCountInString(e.Title) > MaxTitleLen {
-		add("title is required and must be at most %d characters", MaxTitleLen)
+	if e.LiveActivity == nil || e.LiveActivity.Event == "start" || e.Title != "" || e.Body != "" {
+		if strings.TrimSpace(e.Title) == "" || utf8.RuneCountInString(e.Title) > MaxTitleLen {
+			add("title is required and must be at most %d characters", MaxTitleLen)
+		}
+		if strings.TrimSpace(e.Body) == "" || utf8.RuneCountInString(e.Body) > MaxBodyLen {
+			add("body is required and must be at most %d characters", MaxBodyLen)
+		}
 	}
-	if strings.TrimSpace(e.Body) == "" || utf8.RuneCountInString(e.Body) > MaxBodyLen {
-		add("body is required and must be at most %d characters", MaxBodyLen)
-	}
-	if err := e.Route.Validate(); err != nil {
-		add("route: %v", err)
+	if e.LiveActivity == nil || e.Route != (Route{}) {
+		if err := e.Route.Validate(); err != nil {
+			add("route: %v", err)
+		}
 	}
 	if len(e.RecipientIDs) == 0 {
 		add("recipientIds must not be empty")
@@ -292,6 +310,9 @@ func (r Route) Validate() error {
 // share a key, so it doubles as the apns-collapse-id (at most 64 bytes) and
 // replaces the copy already on the device instead of stacking a new one.
 func DedupeKey(e *Envelope) string {
+	if e.LiveActivity != nil {
+		return "" // ActivityKit orders state by timestamp, not alert content.
+	}
 	parts := []string{e.ChannelID, e.Type, e.EnvironmentID, e.Title, e.Body}
 	if e.Resource != nil {
 		parts = append(parts, e.Resource.Kind, e.Resource.ID)
@@ -326,9 +347,12 @@ func arcaneData(e *Envelope) ArcaneData {
 	}
 }
 
-// BuildAPNSPayload projects the envelope into a compact alert payload.
+// BuildAPNSPayload projects a validated envelope into an alert or ActivityKit payload.
 func BuildAPNSPayload(e *Envelope) ([]byte, error) {
-	p := APNSPayload{
+	if e.LiveActivity != nil {
+		return marshalAPNS(e.activityPayload())
+	}
+	return marshalAPNS(APNSPayload{
 		APS: APS{
 			Alert:             APNSAlert{Title: e.Title, Body: e.Body},
 			Sound:             "default",
@@ -337,7 +361,10 @@ func BuildAPNSPayload(e *Envelope) ([]byte, error) {
 			MutableContent:    1,
 		},
 		Arcane: arcaneData(e),
-	}
+	})
+}
+
+func marshalAPNS(p any) ([]byte, error) {
 	b, err := json.Marshal(p)
 	if err != nil {
 		return nil, err

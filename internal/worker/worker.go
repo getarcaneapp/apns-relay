@@ -164,7 +164,20 @@ func (w *Worker) process(ctx context.Context, d store.Delivery) {
 		w.terminal(ctx, d, store.DeliveryFailed, fmt.Sprintf("platform %s not configured", in.Platform), log)
 		return
 	}
-	token, err := w.o.Sealer.Open(in.DeviceTokenEnc, []byte(in.ID))
+	sealed, aad := in.DeviceTokenEnc, []byte(in.ID)
+	if d.ActivityEvent != "" {
+		sealed, err = w.o.Store.ActivityToken(ctx, d.RecipientID, d.ActivityID)
+		if errors.Is(err, store.ErrNotFound) {
+			w.terminal(ctx, d, store.DeliveryDropped, "activity token removed", log)
+			return
+		}
+		if err != nil {
+			w.retry(ctx, d, "load activity token: "+err.Error(), log)
+			return
+		}
+		aad = secrets.ActivityTokenAAD(d.RecipientID, d.ActivityID)
+	}
+	token, err := w.o.Sealer.Open(sealed, aad)
 	if err != nil {
 		w.terminal(ctx, d, store.DeliveryFailed, "cannot decrypt device token", log)
 		return
@@ -172,11 +185,12 @@ func (w *Worker) process(ctx context.Context, d store.Delivery) {
 	sendCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	res, err := sender.Send(sendCtx, push.Notification{
-		DeviceToken: string(token),
-		Environment: in.APNSEnvironment,
-		Payload:     d.Payload,
-		CollapseID:  d.CollapseID,
-		Expiration:  w.o.Now().Add(24 * time.Hour),
+		DeviceToken:   string(token),
+		Environment:   in.APNSEnvironment,
+		ActivityEvent: d.ActivityEvent,
+		Payload:       d.Payload,
+		CollapseID:    d.CollapseID,
+		Expiration:    w.o.Now().Add(24 * time.Hour),
 	})
 	if err != nil {
 		w.retry(ctx, d, "transport: "+err.Error(), log)
@@ -184,6 +198,15 @@ func (w *Worker) process(ctx context.Context, d store.Delivery) {
 	}
 	w.o.Metrics.ObservePushStatus(in.Platform, res.StatusCode, res.Reason)
 	pushReason := fmt.Sprintf("%s %d %s", in.Platform, res.StatusCode, res.Reason)
+	if (d.ActivityEvent != "" && res.Outcome == push.OutcomeInvalidToken) || (d.ActivityEvent == "end" && res.Outcome == push.OutcomeSent) {
+		if err = w.o.Store.DeleteActivityToken(ctx, in.ID, d.RecipientID, d.ActivityID, sealed); err != nil {
+			log.ErrorContext(ctx, "remove activity token failed", "error", err)
+		}
+		if res.Outcome == push.OutcomeInvalidToken {
+			w.terminal(ctx, d, store.DeliveryDropped, pushReason, log)
+			return
+		}
+	}
 	switch res.Outcome {
 	case push.OutcomeSent:
 		if err = w.o.Store.MarkSent(ctx, d.ID); err != nil {

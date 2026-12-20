@@ -55,6 +55,42 @@ func TestProviderTokenIsValidES256AndCached(t *testing.T) {
 	}
 }
 
+func TestLiveActivityHeaders(t *testing.T) {
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	for event, priority := range map[string]string{"start": "10", "update": "5", "end": "10"} {
+		t.Run(event, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/3/device/abcd" || r.Header.Get("Apns-Topic") != "com.example.app.push-type.liveactivity" ||
+					r.Header.Get("Apns-Push-Type") != "liveactivity" || r.Header.Get("Apns-Priority") != priority ||
+					r.Header.Get("Apns-Collapse-Id") != "" || r.Header.Get("Apns-Expiration") != "0" {
+					t.Errorf("unexpected ActivityKit request: %s %v", r.URL.Path, r.Header)
+				}
+			}))
+			defer srv.Close()
+			c, err := NewClient(Config{
+				KeyID:         "K",
+				TeamID:        "T",
+				Topic:         "com.example.app",
+				PrivateKey:    key,
+				SandboxURL:    srv.URL,
+				ProductionURL: srv.URL,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := c.Send(t.Context(), push.Notification{
+				DeviceToken:   "abcd",
+				ActivityEvent: event,
+				CollapseID:    "not-for-activities",
+				Expiration:    time.Now().Add(time.Hour),
+			})
+			if err != nil || res.Outcome != push.OutcomeSent {
+				t.Fatalf("send: %+v %v", res, err)
+			}
+		})
+	}
+}
+
 func TestClientSendClassification(t *testing.T) {
 	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	var status int

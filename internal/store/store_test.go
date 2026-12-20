@@ -67,7 +67,7 @@ func TestPairingAndDeliveries(t *testing.T) {
 		t.Fatalf("re-pair should reuse recipient: %v %+v", err, b2)
 	}
 
-	recips, err := s.ResolveRecipients(ctx, "ch_a", []string{"rcp_1", "rcp_unknown"})
+	recips, err := s.ResolveRecipients(ctx, "ch_a", []string{"rcp_1", "rcp_unknown"}, "")
 	if err != nil || len(recips) != 1 || recips[0].InstallationID != "ins_1" {
 		t.Fatalf("resolve: %v %+v", err, recips)
 	}
@@ -110,7 +110,7 @@ func TestPairingAndDeliveries(t *testing.T) {
 	if len(ds) != 1 || ds[0].Status != DeliveryDropped {
 		t.Fatalf("expected dropped delivery, got %+v", ds)
 	}
-	if r, _ := s.ResolveRecipients(ctx, "ch_a", []string{"rcp_1"}); len(r) != 0 {
+	if r, _ := s.ResolveRecipients(ctx, "ch_a", []string{"rcp_1"}, ""); len(r) != 0 {
 		t.Fatal("binding should be gone after installation delete")
 	}
 	if _, err = s.GetInstallation(ctx, "ins_1"); !errors.Is(err, ErrNotFound) {

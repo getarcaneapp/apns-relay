@@ -1,4 +1,4 @@
-// Package apns sends alert pushes to Apple over HTTP/2 with token-based (JWT) auth.
+// Package apns sends alerts and Live Activities to Apple over HTTP/2 with token-based (JWT) auth.
 package apns
 
 import (
@@ -103,19 +103,27 @@ func (c *Client) Send(ctx context.Context, n push.Notification) (push.Result, er
 		return push.Result{Outcome: push.OutcomeFailed}, err
 	}
 	req.Header.Set("Authorization", "bearer "+token)
-	req.Header.Set("Apns-Topic", c.cfg.Topic)
-	req.Header.Set("Apns-Push-Type", "alert")
-	req.Header.Set("Apns-Priority", "10")
 	req.Header.Set("Content-Type", "application/json")
-	if n.CollapseID != "" {
-		req.Header.Set("Apns-Collapse-Id", n.CollapseID)
-	}
-	if !n.Expiration.IsZero() {
-		req.Header.Set("Apns-Expiration", strconv.FormatInt(n.Expiration.Unix(), 10))
+	if n.ActivityEvent != "" {
+		req.Header.Set("Apns-Topic", c.cfg.Topic+".push-type.liveactivity")
+		req.Header.Set("Apns-Push-Type", "liveactivity")
+		req.Header.Set("Apns-Priority", kit.Ternary(n.ActivityEvent == "update", "5", "10"))
+		req.Header.Set("Apns-Expiration", "0")
+	} else {
+		req.Header.Set("Apns-Topic", c.cfg.Topic)
+		req.Header.Set("Apns-Push-Type", "alert")
+		req.Header.Set("Apns-Priority", "10")
+		if n.CollapseID != "" {
+			req.Header.Set("Apns-Collapse-Id", n.CollapseID)
+		}
+		if !n.Expiration.IsZero() {
+			req.Header.Set("Apns-Expiration", strconv.FormatInt(n.Expiration.Unix(), 10))
+		}
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return push.Result{Outcome: push.OutcomeRetry, Reason: "transport"}, err
+		// The HTTP error includes the request URL, which contains the push token.
+		return push.Result{Outcome: push.OutcomeRetry, Reason: "transport"}, errors.Unwrap(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -192,6 +200,7 @@ func ParseJWTSignature(sig []byte) (*big.Int, *big.Int) {
 func (l *LogSender) Send(ctx context.Context, n push.Notification) (push.Result, error) {
 	l.Log.InfoContext(ctx, "apns log mode: would send",
 		"environment", n.Environment,
+		"activityEvent", n.ActivityEvent,
 		"payloadBytes", len(n.Payload),
 		"collapseId", n.CollapseID)
 	return push.Result{Outcome: push.OutcomeSent, StatusCode: http.StatusOK, ID: "log-mode"}, nil

@@ -60,6 +60,11 @@ func NewSealer(key []byte) (*Sealer, error) {
 	return &Sealer{aead: aead}, nil
 }
 
+// ActivityTokenAAD binds a token to its pairing and activity, separate from the alert token.
+func ActivityTokenAAD(recipientID, activityID string) []byte {
+	return []byte(recipientID + "\x00" + activityID)
+}
+
 // Seal encrypts plaintext, binding it to the additional data (e.g. the owning row id).
 func (s *Sealer) Seal(plaintext, additional []byte) ([]byte, error) {
 	ns := s.aead.NonceSize()

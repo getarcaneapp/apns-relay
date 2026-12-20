@@ -169,6 +169,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc(revokeChannelPattern, s.handleRevokeChannel)
 	mux.HandleFunc("POST /v1/installations", s.handleCreateInstallation)
 	mux.HandleFunc("PUT /v1/installations/{id}/token", s.handleUpdateToken)
+	mux.HandleFunc("PUT /v1/installations/{id}/live-activity-tokens", s.handleActivityToken)
+	mux.HandleFunc("DELETE /v1/installations/{id}/live-activity-tokens", s.handleActivityToken)
 	mux.HandleFunc("DELETE /v1/installations/{id}", s.handleDeleteInstallation)
 	mux.HandleFunc("POST /v1/pair", s.handlePair)
 	mux.HandleFunc("POST /v1/unpair", s.handleUnpair)
@@ -672,7 +674,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 func (s *Server) enqueue(w http.ResponseWriter, r *http.Request, ch *store.Channel, env *envelope.Envelope) {
 	payloads := make(map[string][]byte, 2)
 	builders := map[string]func(*envelope.Envelope) ([]byte, error){push.PlatformAPNS: envelope.BuildAPNSPayload}
-	if s.cfg.FCM.Enabled() {
+	if env.LiveActivity == nil && s.cfg.FCM.Enabled() {
 		builders[push.PlatformFCM] = envelope.BuildFCMPayload
 	}
 	for platform, build := range builders {
@@ -684,7 +686,8 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request, ch *store.Chann
 		}
 		payloads[platform] = payload
 	}
-	recipients, err := s.store.ResolveRecipients(r.Context(), ch.ID, env.RecipientIDs)
+	activity := kit.FromPtr(env.LiveActivity)
+	recipients, err := s.store.ResolveRecipients(r.Context(), ch.ID, env.RecipientIDs, activity.ActivityID)
 	if err != nil {
 		s.internal(w, r, "resolve recipients", err)
 		return
@@ -695,12 +698,17 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request, ch *store.Chann
 	for _, rc := range recipients {
 		known[rc.RecipientID] = true
 		payload, ok := payloads[rc.Platform]
-		if !ok {
-			// Installations left over from when FCM was enabled; nothing can deliver them.
+		if !ok || (env.LiveActivity != nil && !rc.HasActivityToken) {
 			skipped++
 			continue
 		}
-		deliveries = append(deliveries, store.NewDelivery{RecipientID: rc.RecipientID, InstallationID: rc.InstallationID, Payload: payload})
+		deliveries = append(deliveries, store.NewDelivery{
+			RecipientID:    rc.RecipientID,
+			InstallationID: rc.InstallationID,
+			ActivityEvent:  activity.Event,
+			ActivityID:     activity.ActivityID,
+			Payload:        payload,
+		})
 	}
 	unknown := make([]string, 0)
 	for _, id := range env.RecipientIDs {
@@ -724,7 +732,7 @@ func (s *Server) enqueue(w http.ResponseWriter, r *http.Request, ch *store.Chann
 		"eventId", env.EventID,
 		"type", env.Type,
 		"queued", len(deliveries),
-		"skippedDisabledPlatform", skipped,
+		"skippedRecipients", skipped,
 		"unknownRecipients", len(unknown))
 	if len(deliveries) > 0 {
 		s.wake()

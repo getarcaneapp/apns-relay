@@ -51,6 +51,90 @@ key exchange when supported by the peer, with classical fallback. Provider authe
 is still classical: Apple uses ES256, and Google's service-account JWT flow uses RS256.
 The signature setting does not make delivery end-to-end post-quantum.
 
+## iOS Live Activities (ActivityKit)
+
+Use the existing APNs credentials and app bundle ID as `apns.topic`. The relay adds
+`.push-type.liveactivity` for ActivityKit pushes. The iOS app needs a Live Activity
+widget and [ActivityKit push token handling](https://developer.apple.com/documentation/activitykit/starting-and-updating-live-activities-with-activitykit-push-notifications).
+An ordinary notification token can't start or update an activity.
+
+### Register tokens from the app
+
+Arcane opts in only with **All Activities**, push notifications and iOS Live
+Activities enabled. Switching back to **User Initiated** sends `DELETE` with
+`{"recipientId":"rcp_1","all":true}` to remove all ActivityKit tokens for that
+pairing without disabling normal alerts.
+
+After pairing, send `PUT /v1/installations/{id}/live-activity-tokens` with
+`Authorization: Bearer <installationId>.<installationSecret>` and a JSON body:
+
+```json
+{"recipientId":"rcp_1","activityId":"deploy-42","pushToken":"<hex from activity.pushTokenUpdates>"}
+```
+
+- For remote starts (iOS 17.2+), **omit `activityId`** and register the hex token
+  from `Activity<Attributes>.pushToStartTokenUpdates` for each pairing.
+- For each running activity, register its own token using an opaque `activityId`
+  shared with the manager. For a remote start, include that ID in the widget's
+  `attributes` so the app can recover it. Locally started activities work too.
+- Repeat the PUT on token rotation. To unregister, send `DELETE` to the same path
+  with the same JSON identifiers but no `pushToken`. Both operations return `204`.
+  Tokens are encrypted and scoped to the pairing. An accepted end or invalid token
+  removes only that token. Unpairing removes all its tokens.
+
+### Send events from the manager
+
+Sign the exact JSON bytes and send them to `POST /v1/events` with the usual
+`X-Arcane-Signature`. Use a fresh `eventId` and current `occurredAt` for each change.
+The relay converts `occurredAt` to Unix seconds for ActivityKit ordering.
+
+```json
+{
+  "v": 1,
+  "channelId": "ch_1",
+  "recipientIds": ["rcp_1"],
+  "eventId": "deploy-42-start",
+  "occurredAt": "2026-12-19T12:00:00Z",
+  "type": "live_activity",
+  "title": "Deploying web",
+  "body": "Pulling the new image",
+  "liveActivity": {
+    "event": "start",
+    "attributesType": "DeployActivityAttributes",
+    "attributes": {
+      "activityId": "deploy-42",
+      "title": "Deploying web",
+      "symbolName": "shippingbox",
+      "environmentName": "Production"
+    },
+    "contentState": {"phase": "Pulling", "state": "running", "progress": 0}
+  }
+}
+```
+
+For Arcane's `DeployActivityAttributes`, use a unique `attributes.activityId` for
+each run. The relay supplies `attributes.channelId` from the signed channel and
+requests an update token automatically. Other attributes types can request one on
+iOS 18+ with `"inputPushToken": true`. Wait for token registration before sending
+updates. Arcane expects `phase` and `state` (`running`, `success` or `failure`),
+with optional `progress` (0–1) and `detail`. For `update` and `end`, omit `title`
+and `body` unless you want an alert, and replace `liveActivity` with one of:
+
+```json
+{"event":"update","activityId":"deploy-42","contentState":{"phase":"Pulling","state":"running","progress":0.5},"staleDate":1797682200}
+```
+
+```json
+{"event":"end","activityId":"deploy-42","contentState":{"phase":"Complete","state":"success","progress":1},"dismissalDate":1797681900}
+```
+
+`contentState` must match the widget's `ContentState`, including the final state on
+`end`. Optional dates are Unix seconds. `staleDate` applies to starts and updates;
+`dismissalDate` applies to ends. The APNs payload limit is 4096 bytes. Updates use
+priority 5; starts and ends use 10. Android and paired devices without the matching
+ActivityKit token are skipped, not sent fallback alerts. A `queued` count of zero
+still consumes the event ID; use a new ID to send again after registration.
+
 ## Android (FCM)
 
 FCM delivery is off by default. To turn it on, create a service account key in the

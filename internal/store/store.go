@@ -54,11 +54,10 @@ type (
 
 	// Recipient is a resolved binding plus the installation needed to deliver to it.
 	Recipient struct {
-		RecipientID     string
-		InstallationID  string
-		Platform        string
-		APNSEnvironment string
-		DeviceTokenEnc  []byte
+		RecipientID      string
+		InstallationID   string
+		Platform         string
+		HasActivityToken bool
 	}
 
 	// Delivery is one queued push to one recipient.
@@ -69,6 +68,8 @@ type (
 		RecipientID    string
 		InstallationID string
 		CollapseID     string
+		ActivityEvent  string
+		ActivityID     string
 		Status         string
 		LastError      string
 		EventID        string
@@ -82,6 +83,8 @@ type (
 	NewDelivery struct {
 		RecipientID    string
 		InstallationID string
+		ActivityEvent  string
+		ActivityID     string
 		Payload        []byte
 	}
 )
@@ -94,7 +97,7 @@ const (
 	DeliveryDropped = "dropped"
 
 	deliveryColumns = `id, channel_id, event_id, recipient_id, installation_id, collapse_id, payload, status, attempts, next_attempt_at,
-	COALESCE(last_error, ''), created_at, updated_at`
+	COALESCE(last_error, ''), created_at, updated_at, activity_event, activity_id`
 )
 
 var (
@@ -169,6 +172,16 @@ var (
 	CREATE INDEX deliveries_due ON deliveries(status, next_attempt_at);
 	CREATE INDEX deliveries_installation ON deliveries(installation_id);
 	CREATE INDEX deliveries_updated ON deliveries(updated_at);`,
+
+		`CREATE TABLE activity_tokens (
+		recipient_id TEXT NOT NULL REFERENCES bindings(recipient_id) ON DELETE CASCADE,
+		activity_id TEXT NOT NULL,
+		token_enc BLOB NOT NULL,
+		updated_at INTEGER NOT NULL,
+		PRIMARY KEY(recipient_id, activity_id)
+	);
+	ALTER TABLE deliveries ADD COLUMN activity_event TEXT NOT NULL DEFAULT '';
+	ALTER TABLE deliveries ADD COLUMN activity_id TEXT NOT NULL DEFAULT '';`,
 	}
 )
 
@@ -470,18 +483,19 @@ func (s *Store) Unpair(ctx context.Context, recipientID, installationID string) 
 }
 
 // ResolveRecipients returns the recipients of channelID among ids; unknown ids are omitted.
-func (s *Store) ResolveRecipients(ctx context.Context, channelID string, ids []string) ([]Recipient, error) {
+func (s *Store) ResolveRecipients(ctx context.Context, channelID string, ids []string, activityID string) ([]Recipient, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	args := make([]any, 0, len(ids)+1)
-	args = append(args, channelID)
+	args := make([]any, 0, len(ids)+2)
+	args = append(args, activityID, channelID)
 	for _, id := range ids {
 		args = append(args, id)
 	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
-	const base = `SELECT b.recipient_id, i.id, i.platform, i.apns_environment, i.device_token_enc
+	const base = `SELECT b.recipient_id, i.id, i.platform, a.recipient_id IS NOT NULL
 		FROM bindings b JOIN installations i ON i.id = b.installation_id
+		LEFT JOIN activity_tokens a ON a.recipient_id = b.recipient_id AND a.activity_id = ?
 		WHERE b.channel_id = ? AND b.recipient_id IN (%s)`
 	query := fmt.Sprintf(base, placeholders) //nolint:gosec // only "?" placeholders are interpolated; values are bound
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -492,7 +506,7 @@ func (s *Store) ResolveRecipients(ctx context.Context, channelID string, ids []s
 	var out []Recipient
 	for rows.Next() {
 		var r Recipient
-		err = rows.Scan(&r.RecipientID, &r.InstallationID, &r.Platform, &r.APNSEnvironment, &r.DeviceTokenEnc)
+		err = rows.Scan(&r.RecipientID, &r.InstallationID, &r.Platform, &r.HasActivityToken)
 		if err != nil {
 			return nil, err
 		}
@@ -518,14 +532,15 @@ func (s *Store) EnqueueEvent(ctx context.Context, channelID, eventID, collapseID
 		}
 		return err
 	}
-	stmt, err := tx.PrepareContext(ctx, `INSERT INTO deliveries(channel_id, event_id, recipient_id, installation_id, collapse_id, payload, status, attempts, next_attempt_at, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`)
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO deliveries(channel_id, event_id, recipient_id, installation_id, collapse_id, payload, status,
+		activity_event, activity_id, next_attempt_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = stmt.Close() }()
 	for _, d := range deliveries {
-		if _, err = stmt.ExecContext(ctx, channelID, eventID, d.RecipientID, d.InstallationID, collapseID, d.Payload, DeliveryPending, now, now, now); err != nil {
+		if _, err = stmt.ExecContext(ctx, channelID, eventID, d.RecipientID, d.InstallationID, collapseID, d.Payload, DeliveryPending,
+			d.ActivityEvent, d.ActivityID, now, now, now); err != nil {
 			return err
 		}
 	}
@@ -542,7 +557,8 @@ func (s *Store) queryDeliveries(ctx context.Context, query string, args ...any) 
 	for rows.Next() {
 		var d Delivery
 		var next, created, updated int64
-		err = rows.Scan(&d.ID, &d.ChannelID, &d.EventID, &d.RecipientID, &d.InstallationID, &d.CollapseID, &d.Payload, &d.Status, &d.Attempts, &next, &d.LastError, &created, &updated)
+		err = rows.Scan(&d.ID, &d.ChannelID, &d.EventID, &d.RecipientID, &d.InstallationID, &d.CollapseID, &d.Payload,
+			&d.Status, &d.Attempts, &next, &d.LastError, &created, &updated, &d.ActivityEvent, &d.ActivityID)
 		if err != nil {
 			return nil, err
 		}
@@ -614,6 +630,10 @@ func (s *Store) Prune(ctx context.Context, retention time.Duration) error {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM events WHERE received_at < ?`, cutoff); err != nil {
+		return err
+	}
+	// Discard abandoned per-activity tokens, but keep reusable push-to-start tokens.
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM activity_tokens WHERE activity_id != '' AND updated_at < ?`, now.Add(-24*time.Hour).Unix()); err != nil {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM pairing_nonces WHERE expires_at < ?`, now.Unix()); err != nil {
